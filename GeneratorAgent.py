@@ -24,11 +24,14 @@ import json
 import logging
 import time
 import uuid
-import requests
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
-from Models import PayloadCandidate, GenerationResult
+from Prompts import build_messages
+
+import requests
+
+from models import PayloadCandidate, GenerationResult
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("generator_agent")
@@ -183,12 +186,9 @@ class GeneratorAgent:
 
 if __name__ == "__main__":
 
-    def my_prompt_builder(vuln_type: str,typeAgent: str, filter_description: Optional[str]) -> list[dict]:
-
-
 
     config = GeneratorAgentConfig(temperature=0.8)
-    agent = GeneratorAgent(config, prompt_builder=my_prompt_builder)
+    agent = GeneratorAgent(config, prompt_builder=build_messages)
 
     result = agent.generate(vuln_type="xss", filter_description="blocca la stringa <script>")
     print(f"Generati {len(result.payloads)} payload per {result.vuln_type}")
