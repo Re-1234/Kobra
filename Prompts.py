@@ -24,9 +24,6 @@ Rispondi ESCLUSIVAMENTE con un oggetto JSON valido, nessun testo prima o dopo, n
 Genera {n} varianti distinte tra loro (non ripetere la stessa tecnica due volte).
 """.strip()
 
-FIVE_SHOT = """ """
-
-
 
 def _system_prompt(role_context: str) -> str:
     return (
