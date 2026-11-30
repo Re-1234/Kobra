@@ -6,7 +6,7 @@ Agente Generatore - modulo dell'architettura multiagente per il progetto
 
 Responsabilita' di questo modulo:
     - ricevere una richiesta (tipo di vulnerabilita' + eventuale descrizione del filtro)
-    - invocare il prompt_builder fornito dall'esterno (i prompt li scrivi tu)
+    - invocare il prompt_builder fornito dall'esterno 
     - interrogare il modello LLM via Ollama (llama3.2) con temperatura alta
     - validare/normalizzare l'output in un formato strutturato condiviso
       con l'Agente Offuscatore
@@ -31,7 +31,7 @@ from Prompts import build_messages
 
 import requests
 
-from models import PayloadCandidate, GenerationResult
+from Models import PayloadCandidate, GenerationResult
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("generator_agent")
