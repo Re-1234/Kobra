@@ -6,7 +6,7 @@ Agente Generatore - modulo dell'architettura multiagente per il progetto
 
 Responsabilita' di questo modulo:
     - ricevere una richiesta (tipo di vulnerabilita' + eventuale descrizione del filtro)
-    - invocare il prompt_builder fornito dall'esterno 
+    - invocare il prompt_builder fornito dall'esterno (i prompt li scrivi tu)
     - interrogare il modello LLM via Ollama (llama3.2) con temperatura alta
     - validare/normalizzare l'output in un formato strutturato condiviso
       con l'Agente Offuscatore
@@ -27,14 +27,14 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
-from Prompts import build_messages
+from Prompts import build_messages  # vedi prompts.py, modificalo liberamente
 
 import requests
 
 from Models import PayloadCandidate, GenerationResult
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger("generator_agent")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -91,14 +91,23 @@ class GeneratorAgent:
         parsing/validazione -> persistenza su file. Ritorna un GenerationResult
         pronto per essere passato all'Agente Offuscatore.
         """
+        logger.info(
+            "Avvio generazione: vuln_type=%s, filter_description=%r, temperature=%.2f",
+            vuln_type, filter_description, self.config.temperature,
+        )
         messages = self.prompt_builder(vuln_type, filter_description)
 
         last_error: Optional[Exception] = None
         for attempt in range(1, self.config.max_retries + 1):
             try:
                 raw_output = self._call_ollama(messages)
+                logger.debug("Risposta grezza ricevuta (%d caratteri)", len(raw_output))
                 result = self._parse_output(raw_output, vuln_type, filter_description)
                 self._persist(result)
+                logger.info(
+                    "Generazione completata: vuln_type=%s, payload_ottenuti=%d, tentativo=%d",
+                    vuln_type, len(result.payloads), attempt,
+                )
                 return result
             except (ValueError, json.JSONDecodeError) as e:
                 last_error = e
@@ -115,6 +124,10 @@ class GeneratorAgent:
                 )
                 time.sleep(self.config.retry_backoff_seconds * attempt)
 
+        logger.error(
+            "Generazione fallita definitivamente per vuln_type=%s dopo %d tentativi",
+            vuln_type, self.config.max_retries,
+        )
         raise RuntimeError(
             f"Generazione fallita dopo {self.config.max_retries} tentativi "
             f"per vuln_type={vuln_type!r}"
@@ -185,7 +198,6 @@ class GeneratorAgent:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-
 
     config = GeneratorAgentConfig(temperature=0.8)
     agent = GeneratorAgent(config, prompt_builder=build_messages)

@@ -11,7 +11,10 @@ separatamente come deciso.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 _OUTPUT_FORMAT_INSTRUCTIONS = """
 Rispondi ESCLUSIVAMENTE con un oggetto JSON valido, nessun testo prima o dopo, nel formato:
@@ -57,6 +60,7 @@ def build_xss_messages(filter_description: Optional[str], n: int = 5) -> list[di
         '"technique_hint": "event handler onload su tag svg"}\n'
         "Genera varianti nuove ispirate a questi esempi, non ripeterli identici."
     )
+    logger.debug("Prompt XSS costruito (filtro=%r, n=%d)", filter_desc, n)
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
@@ -85,6 +89,7 @@ def build_sqli_messages(filter_description: Optional[str], n: int = 5) -> list[d
         '"technique_hint": "error-based, estrazione tramite messaggio di errore"}\n'
         "Genera varianti nuove ispirate a questi esempi, non ripeterli identici."
     )
+    logger.debug("Prompt SQLi costruito (filtro=%r, n=%d)", filter_desc, n)
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
@@ -115,6 +120,7 @@ def build_cmd_injection_messages(filter_description: Optional[str], n: int = 5) 
         '"technique_hint": "separatore ; con redirezione output su file"}\n'
         "Genera varianti nuove ispirate a questi esempi, non ripeterli identici."
     )
+    logger.debug("Prompt command injection costruito (filtro=%r, n=%d)", filter_desc, n)
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
@@ -131,8 +137,10 @@ PROMPT_BUILDERS = {
 def build_messages(vuln_type: str, filter_description: Optional[str] = None, n: int = 5) -> list[dict]:
     builder = PROMPT_BUILDERS.get(vuln_type)
     if builder is None:
+        logger.error("Richiesto vuln_type non supportato: %r", vuln_type)
         raise ValueError(
             f"Nessun prompt definito per vuln_type={vuln_type!r}. "
             f"Tipi disponibili: {list(PROMPT_BUILDERS)}"
         )
+    logger.info("Costruzione prompt per vuln_type=%s (n=%d)", vuln_type, n)
     return builder(filter_description, n=n)
