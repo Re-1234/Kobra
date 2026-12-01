@@ -192,15 +192,3 @@ class GeneratorAgent:
             json.dump(result.to_dict(), f, ensure_ascii=False, indent=2)
         logger.info("Risultato salvato in %s (%d payload)", path, len(result.payloads))
 
-
-# ---------------------------------------------------------------------------
-# Esempio di utilizzo (il prompt_builder va scritto da te)
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-
-    config = GeneratorAgentConfig(temperature=0.8)
-    agent = GeneratorAgent(config, prompt_builder=build_messages)
-
-    result = agent.generate(vuln_type="xss", filter_description="blocca la stringa <script>")
-    print(f"Generati {len(result.payloads)} payload per {result.vuln_type}")
