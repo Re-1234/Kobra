@@ -33,3 +33,24 @@ class GenerationResult:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+@dataclass
+class ObfuscatedPayload:
+    """Una singola variante offuscata, collegata al payload originale tramite original_id."""
+    original_id: str
+    obfuscated: str
+    technique: str = ""
+
+
+@dataclass
+class ObfuscationResult:
+    """Output completo dell'Agente Offuscatore per un GenerationResult in ingresso."""
+    vuln_type: str
+    items: list[ObfuscatedPayload] = field(default_factory=list)
+    model: str = ""
+    temperature: float = 0.0
+    raw_model_output: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
