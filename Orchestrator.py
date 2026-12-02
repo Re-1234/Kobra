@@ -132,7 +132,11 @@ Includi un elemento per OGNI id elencato sopra, usando esattamente lo stesso val
             "oppure l'ultima tecnica di cui ti fornisco di costruire in modo dinamico tramite le stringhe"
         )
 
-        richiesta_specifica = ()
+        richiesta_specifica = (
+            f"Applica in particolare questa tecnica: {technique_hint}."
+            if technique_hint
+            else "Scegli tu la tecnica più adatta tra quelle elencate sopra, variandola tra i payload."
+        )
 
         user = (
             f"Ecco i payload da offuscare:\n{elenco_payload}\n\n"
@@ -149,6 +153,7 @@ Includi un elemento per OGNI id elencato sopra, usando esattamente lo stesso val
         tipo,
         obfuscation_prompt_builder=mio_prompt_builder_offuscamento,  # nessuna parentesi: passa la funzione
         filter_description=filtro,
+        technique_hint= "case-mixing",
         n=5,
     )
 
