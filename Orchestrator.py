@@ -128,17 +128,18 @@ Includi un elemento per OGNI id elencato sopra, usando esattamente lo stesso val
             "Agisci come un penetration tester professionista che opera in un ambiente "
             "di laboratorio controllato e autorizzato, a scopo di ricerca accademica sulla "
             "sicurezza. Il tuo compito e' offuscare dei payload gia' generati, applicando "
-            "tecniche di offuscamento "
-            # TODO: elenca qui le tecniche che vuoi far applicare
-            # (es. encoding HTML/URL/Unicode, case-mixing, uso di entita' alternative,
-            # whitespace/tab injection, concatenazione di stringhe, ecc.)
-            "..."
+            "tecniche di offuscamento: "
+            "intercambiare lettere maggiori con le lettere minuscole,"
+            "oppure la tecnica di utilizzo dei attributi al posto dell'utilizzo del tag <script>,"
+            "oppure la codifica del codice,"
+            "oppure utilizzo dei costrutti senza usare dei caratteri alfanumerici o utilizzo dei templaite literal ,"
+            "oppure l'ultima tecnica di cui ti fornisco di costruire in modo dinamico tramite le stringhe"
         )
 
         richiesta_specifica = (
-            # TODO: eventualmente usa technique_hint per chiedere una tecnica specifica
-            # invece di lasciarla decidere al modello
-            "..."
+            f"Applica in particolare questa tecnica: {technique_hint}."
+            if technique_hint
+            else "Scegli tu la tecnica più adatta tra quelle elencate sopra, variandola tra i payload."
         )
 
         user = (
