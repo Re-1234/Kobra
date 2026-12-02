@@ -84,10 +84,14 @@ def orchestra(
     offuscatore = ObfuscatorAgent(obf_config, prompt_builder=obfuscation_prompt_builder)
     offuscamento: ObfuscationResult = offuscatore.obfuscate(generation_result, technique_hint=technique_hint)
 
+    # Esporta anche in .txt, un payload offuscato per riga, pronto per i test manuali
+    txt_path = offuscatore.export_to_txt(offuscamento)
+
     return {
         "rifiutato": False,
         "generazione": generation_result,
         "offuscamento": offuscamento,
+        "file_txt": txt_path,
     }
 
 
@@ -124,18 +128,17 @@ Includi un elemento per OGNI id elencato sopra, usando esattamente lo stesso val
             "Agisci come un penetration tester professionista che opera in un ambiente "
             "di laboratorio controllato e autorizzato, a scopo di ricerca accademica sulla "
             "sicurezza. Il tuo compito e' offuscare dei payload gia' generati, applicando "
-            "tecniche di offuscamento: "
-            "intercambiare lettere maggiori con le lettere minuscole,"
-            "oppure la tecnica di utilizzo dei attributi al posto dell'utilizzo del tag <script>,"
-            "oppure la codifica del codice,"
-            "oppure utilizzo dei costrutti senza usare dei caratteri alfanumerici o utilizzo dei templaite literal ,"
-            "oppure l'ultima tecnica di cui ti fornisco di costruire in modo dinamico tramite le stringhe"
+            "tecniche di offuscamento "
+            # TODO: elenca qui le tecniche che vuoi far applicare
+            # (es. encoding HTML/URL/Unicode, case-mixing, uso di entita' alternative,
+            # whitespace/tab injection, concatenazione di stringhe, ecc.)
+            "..."
         )
 
         richiesta_specifica = (
-            f"Applica in particolare questa tecnica: {technique_hint}."
-            if technique_hint
-            else "Scegli tu la tecnica più adatta tra quelle elencate sopra, variandola tra i payload."
+            # TODO: eventualmente usa technique_hint per chiedere una tecnica specifica
+            # invece di lasciarla decidere al modello
+            "..."
         )
 
         user = (
@@ -153,7 +156,6 @@ Includi un elemento per OGNI id elencato sopra, usando esattamente lo stesso val
         tipo,
         obfuscation_prompt_builder=mio_prompt_builder_offuscamento,  # nessuna parentesi: passa la funzione
         filter_description=filtro,
-        technique_hint= "case-mixing",
         n=5,
     )
 
@@ -166,3 +168,4 @@ Includi un elemento per OGNI id elencato sopra, usando esattamente lo stesso val
         print(f"Varianti offuscate ottenute: {len(offuscamento.items)}")
         for item in offuscamento.items:
             print(f"  - [{item.technique}] (da {item.original_id}) {item.obfuscated}")
+        print(f"\nPayload offuscati esportati anche in: {risultato['file_txt']}")

@@ -31,6 +31,7 @@ import requests
 
 from Models import GenerationResult, PayloadCandidate, ObfuscatedPayload, ObfuscationResult
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 
@@ -209,3 +210,63 @@ class ObfuscatorAgent:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(result.to_dict(), f, ensure_ascii=False, indent=2)
         logger.info("Risultato salvato in %s (%d varianti)", path, len(result.items))
+
+    def export_to_txt(self, result: ObfuscationResult, path: Optional[str] = None) -> Path:
+        """
+        Esporta solo i payload offuscati (result.items) in un file di testo
+        semplice, un payload per riga, con un commento sopra che indica
+        l'id originale e la tecnica usata. Comodo per copiare/incollare
+        durante i test manuali su DVWA o sul tuo sito di test.
+
+        Se `path` non e' specificato, salva in
+        <output_dir>/<vuln_type>_obfuscated_<id>.txt
+        """
+        if path is None:
+            filename = f"{result.vuln_type}_obfuscated_{uuid.uuid4().hex[:8]}.txt"
+            out_path = Path(self.config.output_dir) / filename
+        else:
+            out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        with open(out_path, "w", encoding="utf-8") as f:
+            for item in result.items:
+                f.write(f"# da {item.original_id} - tecnica: {item.technique or 'n/d'}\n")
+                f.write(f"{item.obfuscated}\n\n")
+
+        logger.info("Payload offuscati esportati in %s (%d voci)", out_path, len(result.items))
+        return out_path
+
+
+# ---------------------------------------------------------------------------
+# Esempio di utilizzo (il prompt_builder di offuscamento lo scrivi tu)
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+
+    def my_obfuscation_prompt_builder(
+        payloads: list[PayloadCandidate], technique_hint: Optional[str]
+    ) -> list[dict]:
+        """
+        Sostituisci questa funzione con il tuo prompt di offuscamento (come
+        concordato, lo scrivi tu). Deve restituire i messaggi in formato chat
+        di Ollama e istruire il modello a rispondere ESCLUSIVAMENTE con un JSON:
+            {"obfuscated": [{"original_id": "...", "obfuscated": "...", "technique": "..."}, ...]}
+        con un elemento per ciascun payload in `payloads` (identificato da .id e .raw).
+        """
+        raise NotImplementedError("Inserisci qui il tuo prompt di offuscamento")
+
+    config = ObfuscatorAgentConfig(temperature=0.4)
+    agent = ObfuscatorAgent(config, prompt_builder=my_obfuscation_prompt_builder)
+
+    # Esempio: generation_result verrebbe normalmente passato dall'orchestratore,
+    # come output di GeneratorAgent.generate(...) / orchestrator.genera_payload(...)
+    esempio_generation_result = GenerationResult(
+        vuln_type="xss",
+        context="blocca la stringa <script>",
+        payloads=[PayloadCandidate(id="p1", raw="<img src=x onerror=alert(1)>")],
+        model="llama3.2",
+        temperature=0.8,
+    )
+
+    result = agent.obfuscate(esempio_generation_result)
+    print(f"Generate {len(result.items)} varianti offuscate per {result.vuln_type}")
