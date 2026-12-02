@@ -31,7 +31,6 @@ import requests
 
 from Models import GenerationResult, PayloadCandidate, ObfuscatedPayload, ObfuscationResult
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 
@@ -210,5 +209,3 @@ class ObfuscatorAgent:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(result.to_dict(), f, ensure_ascii=False, indent=2)
         logger.info("Risultato salvato in %s (%d varianti)", path, len(result.items))
-
-
