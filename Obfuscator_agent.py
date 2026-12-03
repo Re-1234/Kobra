@@ -15,13 +15,6 @@ Responsabilita' di questo modulo:
 
 Questo file NON contiene le tecniche di offuscamento o il relativo prompt:
 quella parte la scrivi tu nella funzione passata come `prompt_builder`.
-
-NOTA SUI NOMI FILE: _persist() ed export_to_txt() usano un nome FISSO per
-tipo di vulnerabilita' (es. "xss_obfuscated.json"), non piu' un suffisso
-casuale. Questo significa che ogni nuova esecuzione SOVRASCRIVE il file
-precedente dello stesso tipo, invece di accumulare un file diverso ad ogni
-run. Se in futuro ti serve invece conservare uno storico di tutte le
-esecuzioni, puoi reintrodurre un suffisso (es. timestamp) solo in quel punto.
 """
 
 from __future__ import annotations
@@ -29,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -57,6 +51,7 @@ class ObfuscatorAgentConfig:
     retry_backoff_seconds: float = 2.0
     request_timeout_seconds: int = 120
     output_dir: str = "output/obfuscated_payloads"
+    save_json: bool = False  # True per tornare a salvare il JSON grezzo su file
 
 
 # ---------------------------------------------------------------------------
@@ -123,7 +118,8 @@ class ObfuscatorAgent:
                 raw_output = self._call_ollama(messages)
                 logger.debug("Risposta grezza ricevuta (%d caratteri)", len(raw_output))
                 result = self._parse_output(raw_output, generation_result)
-                self._persist(result)
+                if self.config.save_json:
+                    self._persist(result)
                 logger.info(
                     "Offuscamento completato: vuln_type=%s, varianti_ottenute=%d, tentativo=%d",
                     generation_result.vuln_type, len(result.items), attempt,
@@ -180,8 +176,10 @@ class ObfuscatorAgent:
             raise ValueError("Il campo 'obfuscated' manca o non e' una lista non vuota")
 
         id_originali_validi = {p.id for p in generation_result.payloads}
+        raw_per_id = {p.id: p.raw for p in generation_result.payloads}
 
         items: list[ObfuscatedPayload] = []
+        id_gia_visti: set[str] = set()
         for i, item in enumerate(items_raw):
             if not isinstance(item, dict) or "original_id" not in item or "obfuscated" not in item:
                 raise ValueError(f"Formato elemento non riconosciuto all'indice {i}: {item!r}")
@@ -192,14 +190,49 @@ class ObfuscatorAgent:
                     f"original_id={original_id!r} all'indice {i} non corrisponde a nessun "
                     f"payload originale ricevuto ({sorted(id_originali_validi)})"
                 )
+            if original_id in id_gia_visti:
+                raise ValueError(
+                    f"original_id={original_id!r} compare piu' volte: e' atteso un solo "
+                    f"payload offuscato per ciascun id"
+                )
+            id_gia_visti.add(original_id)
+
+            obfuscated_text = item["obfuscated"]
+            original_text = raw_per_id[original_id]
+
+            if obfuscated_text.strip() == original_text.strip():
+                # Il modello ha restituito il payload invariato (eventualmente con
+                # un'etichetta "technique" fuorviante): non e' un offuscamento valido.
+                raise ValueError(
+                    f"original_id={original_id!r}: il payload offuscato e' identico "
+                    f"all'originale, nessuna trasformazione applicata"
+                )
+
+            # Controllo euristico di troncamento/corruzione sintattica: non prova che
+            # il payload sia "corretto" (non possiamo saperlo senza eseguirlo), ma
+            # intercetta i casi piu' evidenti di risposta tagliata a meta'.
+            if "<" in original_text and obfuscated_text.count("<") != obfuscated_text.count(">"):
+                raise ValueError(
+                    f"original_id={original_id!r}: tag HTML non bilanciati nel payload "
+                    f"offuscato (probabile troncamento): {obfuscated_text!r}"
+                )
+            if obfuscated_text.count('"') % 2 != 0 or obfuscated_text.count("'") % 2 != 0:
+                raise ValueError(
+                    f"original_id={original_id!r}: virgolette non bilanciate nel payload "
+                    f"offuscato (probabile troncamento/corruzione): {obfuscated_text!r}"
+                )
 
             items.append(
                 ObfuscatedPayload(
                     original_id=original_id,
-                    obfuscated=item["obfuscated"],
+                    obfuscated=obfuscated_text,
                     technique=item.get("technique", ""),
                 )
             )
+
+        mancanti = id_originali_validi - id_gia_visti
+        if mancanti:
+            raise ValueError(f"Mancano payload offuscati per gli id: {sorted(mancanti)}")
 
         return ObfuscationResult(
             vuln_type=generation_result.vuln_type,
@@ -210,14 +243,11 @@ class ObfuscatorAgent:
         )
 
     def _persist(self, result: ObfuscationResult) -> None:
-        # Nome FISSO per tipo di vulnerabilita' (non piu' un suffisso casuale):
-        # ogni nuova esecuzione sovrascrive il file precedente dello stesso tipo,
-        # invece di accumulare un file diverso ad ogni run.
-        filename = f"{result.vuln_type}_obfuscated.json"
+        filename = f"{result.vuln_type}_obfuscated_{uuid.uuid4().hex[:8]}.json"
         path = Path(self.config.output_dir) / filename
         with open(path, "w", encoding="utf-8") as f:
             json.dump(result.to_dict(), f, ensure_ascii=False, indent=2)
-        logger.info("Risultato salvato (sovrascritto) in %s (%d varianti)", path, len(result.items))
+        logger.info("Risultato salvato in %s (%d varianti)", path, len(result.items))
 
     def export_to_txt(self, result: ObfuscationResult, path: Optional[str] = None) -> Path:
         """
@@ -227,11 +257,10 @@ class ObfuscatorAgent:
         durante i test manuali su DVWA o sul tuo sito di test.
 
         Se `path` non e' specificato, salva in
-        <output_dir>/<vuln_type>_obfuscated.txt (nome fisso: ogni nuova
-        esecuzione sovrascrive il contenuto del file precedente dello stesso tipo).
+        <output_dir>/<vuln_type>_obfuscated_<id>.txt
         """
         if path is None:
-            filename = f"{result.vuln_type}_obfuscated.txt"
+            filename = f"{result.vuln_type}_obfuscated_{uuid.uuid4().hex[:8]}.txt"
             out_path = Path(self.config.output_dir) / filename
         else:
             out_path = Path(path)
@@ -242,7 +271,7 @@ class ObfuscatorAgent:
                 f.write(f"# da {item.original_id} - tecnica: {item.technique or 'n/d'}\n")
                 f.write(f"{item.obfuscated}\n\n")
 
-        logger.info("Payload offuscati esportati (sovrascritti) in %s (%d voci)", out_path, len(result.items))
+        logger.info("Payload offuscati esportati in %s (%d voci)", out_path, len(result.items))
         return out_path
 
 
@@ -251,12 +280,6 @@ class ObfuscatorAgent:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    # Configurazione del logging solo quando il file viene eseguito direttamente
-    # (non quando viene importato da un altro modulo, es. orchestrator.py).
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
 
     def my_obfuscation_prompt_builder(
         payloads: list[PayloadCandidate], technique_hint: Optional[str]
@@ -273,6 +296,8 @@ if __name__ == "__main__":
     config = ObfuscatorAgentConfig(temperature=0.4)
     agent = ObfuscatorAgent(config, prompt_builder=my_obfuscation_prompt_builder)
 
+    # Esempio: generation_result verrebbe normalmente passato dall'orchestratore,
+    # come output di GeneratorAgent.generate(...) / orchestrator.genera_payload(...)
     esempio_generation_result = GenerationResult(
         vuln_type="xss",
         context="blocca la stringa <script>",

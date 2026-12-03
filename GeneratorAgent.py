@@ -23,16 +23,15 @@ from __future__ import annotations
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
-from Prompts import build_messages  # vedi prompts.py, modificalo liberamente
-
+from Prompts import build_messages
 import requests
 
 from Models import PayloadCandidate, GenerationResult
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 
@@ -50,6 +49,7 @@ class GeneratorAgentConfig:
     retry_backoff_seconds: float = 2.0
     request_timeout_seconds: int = 120
     output_dir: str = "output/generated_payloads"
+    save_json: bool = False  # True per tornare a salvare il JSON grezzo su file
 
 
 # ---------------------------------------------------------------------------
@@ -102,7 +102,8 @@ class GeneratorAgent:
                 raw_output = self._call_ollama(messages)
                 logger.debug("Risposta grezza ricevuta (%d caratteri)", len(raw_output))
                 result = self._parse_output(raw_output, vuln_type, filter_description)
-                self._persist(result)
+                if self.config.save_json:
+                    self._persist(result)
                 logger.info(
                     "Generazione completata: vuln_type=%s, payload_ottenuti=%d, tentativo=%d",
                     vuln_type, len(result.payloads), attempt,
@@ -185,8 +186,8 @@ class GeneratorAgent:
         )
 
     def _persist(self, result: GenerationResult) -> None:
-        filename = f"{result.vuln_type}.json"
+        filename = f"{result.vuln_type}_{uuid.uuid4().hex[:8]}.json"
         path = Path(self.config.output_dir) / filename
         with open(path, "w", encoding="utf-8") as f:
             json.dump(result.to_dict(), f, ensure_ascii=False, indent=2)
-        logger.info("Risultato salvato (sovrascritto) in %s (%d payload)", path, len(result.payloads))
+        logger.info("Risultato salvato in %s (%d payload)", path, len(result.payloads))
