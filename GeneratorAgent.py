@@ -23,7 +23,6 @@ from __future__ import annotations
 import json
 import logging
 import time
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -186,9 +185,8 @@ class GeneratorAgent:
         )
 
     def _persist(self, result: GenerationResult) -> None:
-        filename = f"{result.vuln_type}_{uuid.uuid4().hex[:8]}.json"
+        filename = f"{result.vuln_type}.json"
         path = Path(self.config.output_dir) / filename
         with open(path, "w", encoding="utf-8") as f:
             json.dump(result.to_dict(), f, ensure_ascii=False, indent=2)
-        logger.info("Risultato salvato in %s (%d payload)", path, len(result.payloads))
-
+        logger.info("Risultato salvato (sovrascritto) in %s (%d payload)", path, len(result.payloads))

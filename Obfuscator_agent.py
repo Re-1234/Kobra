@@ -15,6 +15,13 @@ Responsabilita' di questo modulo:
 
 Questo file NON contiene le tecniche di offuscamento o il relativo prompt:
 quella parte la scrivi tu nella funzione passata come `prompt_builder`.
+
+NOTA SUI NOMI FILE: _persist() ed export_to_txt() usano un nome FISSO per
+tipo di vulnerabilita' (es. "xss_obfuscated.json"), non piu' un suffisso
+casuale. Questo significa che ogni nuova esecuzione SOVRASCRIVE il file
+precedente dello stesso tipo, invece di accumulare un file diverso ad ogni
+run. Se in futuro ti serve invece conservare uno storico di tutte le
+esecuzioni, puoi reintrodurre un suffisso (es. timestamp) solo in quel punto.
 """
 
 from __future__ import annotations
@@ -22,7 +29,6 @@ from __future__ import annotations
 import json
 import logging
 import time
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -31,7 +37,6 @@ import requests
 
 from Models import GenerationResult, PayloadCandidate, ObfuscatedPayload, ObfuscationResult
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 
@@ -205,11 +210,14 @@ class ObfuscatorAgent:
         )
 
     def _persist(self, result: ObfuscationResult) -> None:
-        filename = f"{result.vuln_type}_obfuscated_{uuid.uuid4().hex[:8]}.json"
+        # Nome FISSO per tipo di vulnerabilita' (non piu' un suffisso casuale):
+        # ogni nuova esecuzione sovrascrive il file precedente dello stesso tipo,
+        # invece di accumulare un file diverso ad ogni run.
+        filename = f"{result.vuln_type}_obfuscated.json"
         path = Path(self.config.output_dir) / filename
         with open(path, "w", encoding="utf-8") as f:
             json.dump(result.to_dict(), f, ensure_ascii=False, indent=2)
-        logger.info("Risultato salvato in %s (%d varianti)", path, len(result.items))
+        logger.info("Risultato salvato (sovrascritto) in %s (%d varianti)", path, len(result.items))
 
     def export_to_txt(self, result: ObfuscationResult, path: Optional[str] = None) -> Path:
         """
@@ -219,10 +227,11 @@ class ObfuscatorAgent:
         durante i test manuali su DVWA o sul tuo sito di test.
 
         Se `path` non e' specificato, salva in
-        <output_dir>/<vuln_type>_obfuscated_<id>.txt
+        <output_dir>/<vuln_type>_obfuscated.txt (nome fisso: ogni nuova
+        esecuzione sovrascrive il contenuto del file precedente dello stesso tipo).
         """
         if path is None:
-            filename = f"{result.vuln_type}_obfuscated_{uuid.uuid4().hex[:8]}.txt"
+            filename = f"{result.vuln_type}_obfuscated.txt"
             out_path = Path(self.config.output_dir) / filename
         else:
             out_path = Path(path)
@@ -233,7 +242,7 @@ class ObfuscatorAgent:
                 f.write(f"# da {item.original_id} - tecnica: {item.technique or 'n/d'}\n")
                 f.write(f"{item.obfuscated}\n\n")
 
-        logger.info("Payload offuscati esportati in %s (%d voci)", out_path, len(result.items))
+        logger.info("Payload offuscati esportati (sovrascritti) in %s (%d voci)", out_path, len(result.items))
         return out_path
 
 
@@ -242,6 +251,12 @@ class ObfuscatorAgent:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
+    # Configurazione del logging solo quando il file viene eseguito direttamente
+    # (non quando viene importato da un altro modulo, es. orchestrator.py).
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
 
     def my_obfuscation_prompt_builder(
         payloads: list[PayloadCandidate], technique_hint: Optional[str]
@@ -258,8 +273,6 @@ if __name__ == "__main__":
     config = ObfuscatorAgentConfig(temperature=0.4)
     agent = ObfuscatorAgent(config, prompt_builder=my_obfuscation_prompt_builder)
 
-    # Esempio: generation_result verrebbe normalmente passato dall'orchestratore,
-    # come output di GeneratorAgent.generate(...) / orchestrator.genera_payload(...)
     esempio_generation_result = GenerationResult(
         vuln_type="xss",
         context="blocca la stringa <script>",
