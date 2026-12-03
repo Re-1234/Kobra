@@ -33,6 +33,33 @@ from Models import GenerationResult, PayloadCandidate, ObfuscatedPayload, Obfusc
 
 logger = logging.getLogger(__name__)
 
+# Caratteri con cui un payload troncato a meta' tipicamente finisce
+# (un attributo o un'espressione interrotta proprio sull'operatore/separatore).
+_CARATTERI_FINALI_SOSPETTI = ("=", "-", ":", "&", "%")
+
+
+def _conta_aperture_chiusure_tag(testo: str) -> tuple[int, int]:
+    """
+    Conta le aperture/chiusure di tag, considerando sia '<'/'>' letterali sia
+    le forme piu' comuni di HTML entity encoding (&lt;/&gt;, &#60;/&#62;,
+    &#x3c;/&#x3e;), perche' un payload offuscato con questa tecnica non ha
+    mai il carattere letterale ma puo' comunque essere troncato a meta'.
+    """
+    testo_minuscolo = testo.lower()
+    aperture = (
+        testo.count("<")
+        + testo_minuscolo.count("&lt;")
+        + testo.count("&#60;")
+        + testo_minuscolo.count("&#x3c;")
+    )
+    chiusure = (
+        testo.count(">")
+        + testo_minuscolo.count("&gt;")
+        + testo.count("&#62;")
+        + testo_minuscolo.count("&#x3e;")
+    )
+    return aperture, chiusure
+
 
 # ---------------------------------------------------------------------------
 # Configurazione dell'agente
@@ -149,6 +176,49 @@ class ObfuscatorAgent:
             f"per vuln_type={generation_result.vuln_type!r}"
         ) from last_error
 
+    def obfuscate_each(
+        self,
+        generation_result: GenerationResult,
+        technique_hint: Optional[str] = None,
+    ) -> ObfuscationResult:
+        """
+        Come obfuscate(), ma processa i payload UNO ALLA VOLTA invece che in
+        un unico batch. Un prompt piu' piccolo (un solo payload da offuscare,
+        un solo elemento atteso in risposta) riduce il rischio di troncamento
+        osservato con batch piu' grandi. Se un singolo payload fallisce anche
+        dopo i suoi retry, viene SALTATO (loggato come warning) invece di far
+        fallire l'intero lotto: il risultato finale contiene comunque le
+        varianti ottenute per gli altri payload.
+        """
+        tutti_gli_items: list[ObfuscatedPayload] = []
+        raw_output_concatenato: list[str] = []
+
+        for payload in generation_result.payloads:
+            sotto_risultato = GenerationResult(
+                vuln_type=generation_result.vuln_type,
+                context=generation_result.context,
+                payloads=[payload],
+                model=generation_result.model,
+                temperature=generation_result.temperature,
+            )
+            try:
+                parziale = self.obfuscate(sotto_risultato, technique_hint=technique_hint)
+                tutti_gli_items.extend(parziale.items)
+                raw_output_concatenato.append(parziale.raw_model_output)
+            except RuntimeError as e:
+                logger.warning(
+                    "Payload %s saltato: offuscamento fallito anche processandolo da solo (%s)",
+                    payload.id, e,
+                )
+
+        return ObfuscationResult(
+            vuln_type=generation_result.vuln_type,
+            items=tutti_gli_items,
+            model=self.config.model,
+            temperature=self.config.temperature,
+            raw_model_output="\n---\n".join(raw_output_concatenato),
+        )
+
     # -- Interni ----------------------------------------------------------------
 
     def _call_ollama(self, messages: list[dict]) -> str:
@@ -211,15 +281,24 @@ class ObfuscatorAgent:
             # Controllo euristico di troncamento/corruzione sintattica: non prova che
             # il payload sia "corretto" (non possiamo saperlo senza eseguirlo), ma
             # intercetta i casi piu' evidenti di risposta tagliata a meta'.
-            if "<" in original_text and obfuscated_text.count("<") != obfuscated_text.count(">"):
-                raise ValueError(
-                    f"original_id={original_id!r}: tag HTML non bilanciati nel payload "
-                    f"offuscato (probabile troncamento): {obfuscated_text!r}"
-                )
+            if "<" in original_text:
+                aperture, chiusure = _conta_aperture_chiusure_tag(obfuscated_text)
+                if aperture != chiusure:
+                    raise ValueError(
+                        f"original_id={original_id!r}: tag HTML non bilanciati nel payload "
+                        f"offuscato, anche considerando l'encoding (probabile troncamento): "
+                        f"{obfuscated_text!r}"
+                    )
             if obfuscated_text.count('"') % 2 != 0 or obfuscated_text.count("'") % 2 != 0:
                 raise ValueError(
                     f"original_id={original_id!r}: virgolette non bilanciate nel payload "
                     f"offuscato (probabile troncamento/corruzione): {obfuscated_text!r}"
+                )
+            if obfuscated_text.rstrip().endswith(_CARATTERI_FINALI_SOSPETTI):
+                raise ValueError(
+                    f"original_id={original_id!r}: il payload offuscato termina con un "
+                    f"carattere che indica tipicamente un troncamento ({obfuscated_text[-1]!r}): "
+                    f"{obfuscated_text!r}"
                 )
 
             items.append(

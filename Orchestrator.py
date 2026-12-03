@@ -62,7 +62,10 @@ def orchestra(
 
     obf_config = obfuscator_config or ObfuscatorAgentConfig(model=MODELLO)
     offuscatore = ObfuscatorAgent(obf_config, prompt_builder=obfuscation_prompt_builder)
-    offuscamento: ObfuscationResult = offuscatore.obfuscate(generation_result, technique_hint=technique_hint)
+    # Un payload alla volta invece che in un unico batch da 5: prompt piu'
+    # piccolo, meno rischio di troncamento, un payload problematico non
+    # blocca piu' gli altri (vedi obfuscate_each in obfuscator_agent.py).
+    offuscamento: ObfuscationResult = offuscatore.obfuscate_each(generation_result, technique_hint=technique_hint)
 
     txt_path = offuscatore.export_to_txt(offuscamento)
 
@@ -141,10 +144,16 @@ In tutti i casi il valore "obfuscated" e' SINTATTICAMENTE DIVERSO dall'originale
 restituire mai il payload invariato, anche se cambi solo l'etichetta "technique".
 """.strip()
 
+    numero_payload = len(payloads)
     user = (
         f"Ecco i payload da offuscare:\n{elenco_payload}\n\n"
-        f"{richiesta_specifica} Restituisci ESATTAMENTE un elemento offuscato per ciascun id elencato "
-        f"sopra (non di piu', non di meno), e il valore offuscato deve differire da quello originale.\n\n"
+        f"{richiesta_specifica}\n\n"
+        f"VINCOLO SUL NUMERO DI ELEMENTI (fondamentale, leggi con attenzione): "
+        f"sopra ci sono esattamente {numero_payload} payload da offuscare. L'array \"obfuscated\" "
+        f"nella tua risposta deve contenere ESATTAMENTE {numero_payload} elementi, nemmeno uno di "
+        f"piu'. Anche se conosci piu' tecniche applicabili allo stesso payload, NON generare piu' "
+        f"varianti per lo stesso id: scegline una sola tecnica per ciascun payload e basta. "
+        f"Se generi piu' di {numero_payload} elementi, la risposta viene considerata non valida.\n\n"
         f"{esempio_formato}\n\n"
         f"{formato_output}"
     )
