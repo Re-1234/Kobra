@@ -23,7 +23,7 @@ from urllib.parse import unquote
 import requests
 
 from Models import GenerationResult, PayloadCandidate, ObfuscatedPayload, ObfuscationResult
-from technique_planner import TECHNIQUES, TECHNIQUE_APPLICATION_ORDER, build_technique_plan
+from techinique_planner import TECHNIQUES, TECHNIQUE_APPLICATION_ORDER, build_technique_plan
 
 logger = logging.getLogger(__name__)
 
