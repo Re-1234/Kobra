@@ -192,5 +192,6 @@ if __name__ == "__main__":
         print(f"\nPayload generati: {len(risultato['generazione'].payloads)}")
         print(f"Varianti offuscate ottenute: {len(offuscamento.items)}")
         for item in offuscamento.items:
-            print(f"  - [{item.technique}] (da {item.original_id}) {item.obfuscated}")
+            marcatore = " ⚠ etichetta sospetta" if item.technique_plausibile is False else ""
+            print(f"  - [{item.technique}] (da {item.original_id}) {item.obfuscated}{marcatore}")
         print(f"\nPayload offuscati esportati anche in: {risultato['file_txt']}")

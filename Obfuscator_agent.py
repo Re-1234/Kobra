@@ -61,6 +61,45 @@ def _conta_aperture_chiusure_tag(testo: str) -> tuple[int, int]:
     return aperture, chiusure
 
 
+def _verifica_tecnica_plausibile(technique: str, obfuscated: str) -> Optional[bool]:
+    """
+    Verifica EURISTICA (non una prova formale) che il contenuto del payload
+    sia coerente con la tecnica dichiarata dal modello nel campo "technique".
+    Il modello spesso "etichetta" l'output in modo plausibile ma non fedele
+    a quello che ha effettivamente fatto - questo controllo serve a non
+    doverlo scoprire a occhio ogni volta.
+
+    Ritorna:
+      - True  se l'etichetta rientra in una categoria nota ed e' coerente col contenuto
+      - False se l'etichetta rientra in una categoria nota ma NON e' coerente
+      - None  se l'etichetta non corrisponde a nessuna categoria riconosciuta
+              (non possiamo verificarla, non e' un errore)
+    """
+    tecnica = technique.lower()
+
+    lettere = [c for c in obfuscated if c.isalpha()]
+    ha_maiuscole = any(c.isupper() for c in lettere)
+    ha_minuscole = any(c.islower() for c in lettere)
+
+    if "case" in tecnica or "maiusc" in tecnica or "minusc" in tecnica:
+        return ha_maiuscole and ha_minuscole
+
+    if "encod" in tecnica or "entity" in tecnica or "unicode" in tecnica:
+        indicatori = ("&#", "&lt;", "&gt;", "%3c", "%3C", "%3e", "%3E", "\\u", "&#x")
+        return any(ind in obfuscated for ind in indicatori)
+
+    if "attribut" in tecnica or ("script" in tecnica and "senza" in tecnica):
+        return "<script" not in obfuscated.lower()
+
+    if "template" in tecnica or "alfanumeric" in tecnica:
+        return "`" in obfuscated
+
+    if "concaten" in tecnica or "dinamic" in tecnica:
+        return "+" in obfuscated
+
+    return None  # etichetta non riconosciuta tra le tecniche note, non verificabile
+
+
 # ---------------------------------------------------------------------------
 # Configurazione dell'agente
 # ---------------------------------------------------------------------------
@@ -301,11 +340,21 @@ class ObfuscatorAgent:
                     f"{obfuscated_text!r}"
                 )
 
+            technique_dichiarata = item.get("technique", "")
+            plausibile = _verifica_tecnica_plausibile(technique_dichiarata, obfuscated_text)
+            if plausibile is False:
+                logger.warning(
+                    "original_id=%s: la tecnica dichiarata (%r) non sembra corrispondere "
+                    "al contenuto del payload offuscato: %r",
+                    original_id, technique_dichiarata, obfuscated_text,
+                )
+
             items.append(
                 ObfuscatedPayload(
                     original_id=original_id,
                     obfuscated=obfuscated_text,
-                    technique=item.get("technique", ""),
+                    technique=technique_dichiarata,
+                    technique_plausibile=plausibile,
                 )
             )
 
@@ -347,43 +396,13 @@ class ObfuscatorAgent:
 
         with open(out_path, "w", encoding="utf-8") as f:
             for item in result.items:
-                f.write(f"# da {item.original_id} - tecnica: {item.technique or 'n/d'}\n")
+                nota_verifica = {
+                    True: "verificata",
+                    False: "NON corrisponde al contenuto",
+                    None: "non verificabile",
+                }[item.technique_plausibile]
+                f.write(f"# da {item.original_id} - tecnica dichiarata: {item.technique or 'n/d'} ({nota_verifica})\n")
                 f.write(f"{item.obfuscated}\n\n")
 
         logger.info("Payload offuscati esportati in %s (%d voci)", out_path, len(result.items))
         return out_path
-
-
-# ---------------------------------------------------------------------------
-# Esempio di utilizzo (il prompt_builder di offuscamento lo scrivi tu)
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-
-    def my_obfuscation_prompt_builder(
-        payloads: list[PayloadCandidate], technique_hint: Optional[str]
-    ) -> list[dict]:
-        """
-        Sostituisci questa funzione con il tuo prompt di offuscamento (come
-        concordato, lo scrivi tu). Deve restituire i messaggi in formato chat
-        di Ollama e istruire il modello a rispondere ESCLUSIVAMENTE con un JSON:
-            {"obfuscated": [{"original_id": "...", "obfuscated": "...", "technique": "..."}, ...]}
-        con un elemento per ciascun payload in `payloads` (identificato da .id e .raw).
-        """
-        raise NotImplementedError("Inserisci qui il tuo prompt di offuscamento")
-
-    config = ObfuscatorAgentConfig(temperature=0.4)
-    agent = ObfuscatorAgent(config, prompt_builder=my_obfuscation_prompt_builder)
-
-    # Esempio: generation_result verrebbe normalmente passato dall'orchestratore,
-    # come output di GeneratorAgent.generate(...) / orchestrator.genera_payload(...)
-    esempio_generation_result = GenerationResult(
-        vuln_type="xss",
-        context="blocca la stringa <script>",
-        payloads=[PayloadCandidate(id="p1", raw="<img src=x onerror=alert(1)>")],
-        model="llama3.2",
-        temperature=0.8,
-    )
-
-    result = agent.obfuscate(esempio_generation_result)
-    print(f"Generate {len(result.items)} varianti offuscate per {result.vuln_type}")

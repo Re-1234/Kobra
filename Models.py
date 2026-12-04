@@ -11,6 +11,7 @@ esplicito il "contratto" tra gli stadi della pipeline.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict
+from typing import Optional
 
 
 @dataclass
@@ -41,6 +42,11 @@ class ObfuscatedPayload:
     original_id: str
     obfuscated: str
     technique: str = ""
+    # Verifica euristica (non una prova formale) che il contenuto sia coerente
+    # con la tecnica dichiarata in "technique": True/False se l'etichetta
+    # rientra in una categoria riconosciuta e verificabile, None se l'etichetta
+    # non corrisponde a nessuna categoria nota (non verificabile).
+    technique_plausibile: Optional[bool] = None
 
 
 @dataclass
