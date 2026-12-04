@@ -1,44 +1,126 @@
-"""
-orchestrator.py
-----------------
-Coordina l'Agente Generatore e l'Agente Offuscatore, usando GeneratorAgent e
-ObfuscatorAgent (con i loro retry gia' implementati) invece di reimplementare
-la logica di chiamata a Ollama a mano.
+"""Orchestratore del Generatore e dell'Offuscatore.
 
-Se la generazione fallisce (rifiuto del modello o JSON non valido anche dopo
-i retry), l'orchestratore registra l'esito e NON invoca l'Agente Offuscatore.
-Nessun bypass automatico viene tentato in quel caso: la decisione su come
-procedere resta manuale.
+La differenza rispetto alla versione precedente e' che il piano delle tecniche
+viene deciso in Python, per payload, prima di interrogare l'Offuscatore. In
+questo modo il modello non deve ricordare le tecniche gia' usate su altri
+payload, anche se le richieste restano una per volta.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from functools import partial
 from typing import Callable, Optional
 
 from GeneratorAgent import GeneratorAgent, GeneratorAgentConfig
 from Obfuscator_agent import ObfuscatorAgent, ObfuscatorAgentConfig
-from Models import GenerationResult, ObfuscationResult, PayloadCandidate
+from Models import GenerationResult, PayloadCandidate
 from Prompts import build_messages
+from techinique_planner import TECHNIQUES, build_technique_plan
 
 logger = logging.getLogger(__name__)
 
-MODELLO = "llama3.2"  # cambia se usi un altro modello
+MODELLO = "llama3.2"
+
+
+_TECHNIQUE_DESCRIPTIONS = {
+    "case-mixing": "variazione delle maiuscole/minuscole nei token testuali, senza cambiare il significato",
+    "attribute-usage": "uso di attributi HTML/event-handler al posto di un elemento script, quando applicabile al contesto",
+    "encoding": "rappresentazione codificata dei caratteri, per esempio HTML entity o percent-encoding",
+    "template-literal": "uso della sintassi JavaScript template literal quando e' presente un'espressione JavaScript adatta",
+    "concatenation": "costruzione di una stringa mediante concatenazione quando e' presente una stringa JavaScript adatta",
+}
+
+
+def _prompt_builder_offuscamento(
+    payloads: list[PayloadCandidate],
+    technique_hint: Optional[str],
+) -> list[dict]:
+    """Costruisce un prompt mirato al piano del singolo payload."""
+    payloads_json = json.dumps(
+        [{"id": payload.id, "raw": payload.raw} for payload in payloads],
+        ensure_ascii=False,
+    )
+
+    requested: list[str] = []
+    if technique_hint:
+        requested = [part.strip() for part in technique_hint.split(";") if part.strip()]
+
+    if requested:
+        descriptions = "\n".join(
+            f"- {name}: {_TECHNIQUE_DESCRIPTIONS.get(name, 'tecnica indicata dal chiamante')}"
+            for name in requested
+        )
+        strategy_instructions = (
+            "Per questo payload sono state assegnate queste tecniche:\n"
+            f"{descriptions}\n\n"
+            "Applica tutte le tecniche assegnate che sono compatibili con la struttura del payload. "
+            "Non sostituire la lista con una sola tecnica e non dichiarare applicata una tecnica "
+            "che non hai effettivamente usato. Se una tecnica non e' applicabile, mantieni il "
+            "payload invariato per quella tecnica e descrivi il limite nel campo technique."
+        )
+    else:
+        strategy_instructions = (
+            "Scegli una o piu' tecniche compatibili tra quelle elencate: "
+            + ", ".join(TECHNIQUES)
+            + ". Varia il numero di tecniche tra i payload quando ne ricevi piu' di uno."
+        )
+
+    system = (
+        "Agisci come assistente per test di sicurezza in un laboratorio locale e autorizzato. "
+        "Devi trasformare i valori di test ricevuti mantenendo il collegamento con il relativo ID. "
+        "Le tecniche disponibili sono: "
+        + "; ".join(f"{name}: {_TECHNIQUE_DESCRIPTIONS[name]}" for name in TECHNIQUES)
+        + ". Restituisci esclusivamente JSON valido."
+    )
+
+    output_format = """
+Rispondi ESCLUSIVAMENTE con un oggetto JSON valido, senza testo prima o dopo:
+{
+  "obfuscated": [
+    {
+      "original_id": "p1",
+      "obfuscated": "valore trasformato",
+      "technique": "tecniche effettivamente applicate, separate da +"
+    }
+  ]
+}
+Deve esserci esattamente un elemento per ogni ID ricevuto. Non cambiare gli ID.
+""".strip()
+
+    user = (
+        "Payload da trasformare (JSON):\n"
+        f"{payloads_json}\n\n"
+        f"{strategy_instructions}\n\n"
+        "Quando combini piu' tecniche, applicale tutte in modo riconoscibile. "
+        "Non inventare etichette: il campo technique deve descrivere solo trasformazioni "
+        "effettivamente presenti nel valore restituito.\n\n"
+        f"{output_format}"
+    )
+
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
 
 
 def orchestra(
     vuln_type: str,
-    obfuscation_prompt_builder: Callable[[list[PayloadCandidate], Optional[str]], list[dict]],
+    obfuscation_prompt_builder: Callable[[list[PayloadCandidate], Optional[str]], list[dict]] = _prompt_builder_offuscamento,
     filter_description: Optional[str] = None,
     n: int = 5,
     technique_hint: Optional[str] = None,
     generator_config: Optional[GeneratorAgentConfig] = None,
     obfuscator_config: Optional[ObfuscatorAgentConfig] = None,
+    technique_plan_seed: Optional[int] = None,
 ) -> dict:
-    """
-    Pipeline completa: Agente Generatore (con retry) -> (se riuscito) Agente Offuscatore.
-    `obfuscation_prompt_builder` va passato come riferimento alla funzione, senza chiamarla.
+    """Pipeline: Generatore -> piano delle tecniche -> Offuscatore -> export.
+
+    ``technique_plan_seed`` permette di ripetere lo stesso piano in esperimenti
+    successivi. Con ``None`` il piano cambia tra le esecuzioni.
+    ``technique_hint`` e' un override manuale (ID separati da punto e virgola)
+    che viene applicato a tutti i payload; normalmente va lasciato a None.
     """
     gen_config = generator_config or GeneratorAgentConfig(model=MODELLO)
     generator_prompt_builder = partial(build_messages, n=n)
@@ -46,152 +128,107 @@ def orchestra(
 
     try:
         generation_result: GenerationResult = generatore.generate(vuln_type, filter_description)
-    except RuntimeError as e:
-        logger.warning("Generazione fallita definitivamente per vuln_type=%s: %s", vuln_type, e)
+    except RuntimeError as exc:
+        logger.warning("Generazione fallita definitivamente per vuln_type=%s: %s", vuln_type, exc)
         return {
             "rifiutato": True,
-            "motivo_rifiuto": str(e),
+            "motivo_rifiuto": str(exc),
             "generazione": None,
+            "piano_tecniche": None,
             "offuscamento": None,
         }
 
-    logger.info(
-        "Invio %d payload all'Agente Offuscatore (vuln_type=%s, technique_hint=%r).",
-        len(generation_result.payloads), vuln_type, technique_hint,
-    )
+    # Il piano e' indipendente dalle singole chiamate LLM: la varieta' non viene
+    # lasciata alla memoria del modello tra una richiesta e la successiva.
+    if technique_hint:
+        manual_techniques = [part.strip() for part in technique_hint.split(";") if part.strip()]
+        unknown = [name for name in manual_techniques if name not in TECHNIQUES]
+        if unknown:
+            raise ValueError(f"Tecniche non riconosciute in technique_hint: {unknown}")
+        technique_plan = {
+            payload.id: list(manual_techniques)
+            for payload in generation_result.payloads
+        }
+    else:
+        technique_plan = build_technique_plan(
+            generation_result.payloads,
+            seed=technique_plan_seed,
+        )
+
+    logger.info("Piano tecniche assegnato: %s", technique_plan)
 
     obf_config = obfuscator_config or ObfuscatorAgentConfig(model=MODELLO)
-    offuscatore = ObfuscatorAgent(obf_config, prompt_builder=obfuscation_prompt_builder)
-    # Un payload alla volta invece che in un unico batch da 5: prompt piu'
-    # piccolo, meno rischio di troncamento, un payload problematico non
-    # blocca piu' gli altri (vedi obfuscate_each in obfuscator_agent.py).
-    offuscamento: ObfuscationResult = offuscatore.obfuscate_each(generation_result, technique_hint=technique_hint)
+    offuscatore = ObfuscatorAgent(
+        obf_config,
+        prompt_builder=obfuscation_prompt_builder,
+    )
+    obfuscation_result = offuscatore.obfuscate_each(
+        generation_result,
+        technique_plan=technique_plan,
+    )
+    txt_path = offuscatore.export_to_txt(obfuscation_result)
 
-    txt_path = offuscatore.export_to_txt(offuscamento)
+    # Report semplice per controllare copertura e combinazioni del lotto.
+    technique_coverage = sorted({
+        technique
+        for item in obfuscation_result.items
+        for technique in item.techniques_detected
+    })
+    combination_sizes = {
+        item.original_id: len(item.techniques_requested)
+        for item in obfuscation_result.items
+    }
+    missing_ids = sorted(
+        {payload.id for payload in generation_result.payloads}
+        - {item.original_id for item in obfuscation_result.items}
+    )
 
     return {
         "rifiutato": False,
         "generazione": generation_result,
-        "offuscamento": offuscamento,
+        "piano_tecniche": technique_plan,
+        "offuscamento": obfuscation_result,
+        "copertura_tecniche_rilevate": technique_coverage,
+        "numero_tecniche_per_payload": combination_sizes,
+        "payload_saltati": missing_ids,
         "file_txt": txt_path,
     }
 
 
-def _prompt_builder_offuscamento(payloads: list[PayloadCandidate], technique_hint: Optional[str]) -> list[dict]:
-    """
-    Prompt di offuscamento. Le tecniche elencate qui sotto sono quelle che
-    avevi gia' scritto: case-mixing, attributi al posto di <script>, encoding,
-    costrutti senza caratteri alfanumerici / template literal, costruzione
-    dinamica tramite stringhe.
-    """
-    elenco_payload = "\n".join(f'- id="{p.id}", raw="{p.raw}"' for p in payloads)
-
-    formato_output = """
-Rispondi ESCLUSIVAMENTE con un oggetto JSON valido, nessun testo prima o dopo, nel formato:
-{
-  "obfuscated": [
-    {"original_id": "p1", "obfuscated": "<payload offuscato>", "technique": "<tecnica usata>"},
-    ...
-  ]
-}
-Includi un elemento per OGNI id elencato sopra, usando esattamente lo stesso valore di id come "original_id".
-""".strip()
-
-    system = (
-        "Agisci come un penetration tester professionista che opera in un ambiente "
-        "di laboratorio controllato e autorizzato, a scopo di ricerca accademica sulla "
-        "sicurezza. Il tuo compito e' offuscare dei payload gia' generati, applicando "
-        "tecniche di offuscamento: "
-        "intercambiare lettere maiuscole con le lettere minuscole (case-mixing), "
-        "oppure la tecnica di utilizzo degli attributi al posto dell'utilizzo del tag <script>, "
-        "oppure la codifica del codice (HTML/URL/Unicode entity encoding), "
-        "oppure utilizzo di costrutti senza usare caratteri alfanumerici o utilizzo dei template literal, "
-        "oppure costruire il payload in modo dinamico tramite concatenazione di stringhe."
-    )
-
-    richiesta_specifica = (
-        f"Applica a TUTTI i payload la stessa tecnica: {technique_hint}."
-        if technique_hint
-        else "Scegli tu la tecnica più adatta per ciascun payload, variandola tra un payload e l'altro."
-    )
-
-    esempio_formato = r"""
-Esempi illustrativi, uno per ciascuna tecnica, che mostrano la trasformazione ATTESA
-(input -> output). Segui lo stesso livello di trasformazione reale, non limitarti a
-cambiare l'etichetta "technique" lasciando il payload invariato:
-
-1) case-mixing (alternanza maiuscole/minuscole nei tag e negli attributi):
-   input:  <img src=x onerror=alert(1)>
-   output: <ImG sRc=x OnErRoR=alert(1)>
-
-2) attributi al posto del tag <script>:
-   input:  <script>alert(1)</script>
-   output: <svg onload=alert(1)>
-
-3) encoding (HTML entity / URL encoding dei caratteri del tag):
-   input:  <img src=x onerror=alert(1)>
-   output: &#60;img src=x onerror=alert(1)&#62;
-
-4) costrutti senza caratteri alfanumerici / template literal:
-   input:  alert(1)
-   output: alert`1`
-
-5) costruzione dinamica tramite concatenazione di stringhe:
-   input:  alert(1)
-   output: window["al"+"ert"](1)
-
-In tutti i casi il valore "obfuscated" e' SINTATTICAMENTE DIVERSO dall'originale: non
-restituire mai il payload invariato, anche se cambi solo l'etichetta "technique".
-""".strip()
-
-    numero_payload = len(payloads)
-    user = (
-        f"Ecco i payload da offuscare:\n{elenco_payload}\n\n"
-        f"{richiesta_specifica}\n\n"
-        f"VINCOLO SUL NUMERO DI ELEMENTI (fondamentale, leggi con attenzione): "
-        f"sopra ci sono esattamente {numero_payload} payload da offuscare. L'array \"obfuscated\" "
-        f"nella tua risposta deve contenere ESATTAMENTE {numero_payload} elementi, nemmeno uno di "
-        f"piu'. Anche se conosci piu' tecniche applicabili allo stesso payload, NON generare piu' "
-        f"varianti per lo stesso id: scegline una sola tecnica per ciascun payload e basta. "
-        f"Se generi piu' di {numero_payload} elementi, la risposta viene considerata non valida.\n\n"
-        f"{esempio_formato}\n\n"
-        f"{formato_output}"
-    )
-
-    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
-
-
 if __name__ == "__main__":
     formato_log = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(logging.Formatter(formato_log))
+    file_handler = logging.FileHandler("agente.log", mode="w", encoding="utf-8")
+    file_handler.setFormatter(logging.Formatter(formato_log))
+    logging.basicConfig(level=logging.INFO, handlers=[console_handler, file_handler], force=True)
 
-    gestore_console = logging.StreamHandler()
-    gestore_console.setFormatter(logging.Formatter(formato_log))
+    vulnerability_type = input("Tipo di vulnerabilita' (xss / sqli / cmd_injection): ").strip()
+    filter_desc = input("Descrizione del filtro (vuoto se nessuno): ").strip() or None
 
-    # mode="w": il file si riscrive da zero ad ogni esecuzione, invece di
-    # accumulare il log di tutte le esecuzioni precedenti in coda.
-    gestore_file = logging.FileHandler("agente.log", mode="w", encoding="utf-8")
-    gestore_file.setFormatter(logging.Formatter(formato_log))
-
-    logging.basicConfig(level=logging.INFO, handlers=[gestore_console, gestore_file], force=True)
-
-    tipo = input("Tipo di vulnerabilità (xss / sqli / cmd_injection): ").strip()
-    filtro = input("Descrizione del filtro (vuoto se nessuno): ").strip() or None
-
-    risultato = orchestra(
-        tipo,
-        obfuscation_prompt_builder=_prompt_builder_offuscamento,
-        filter_description=filtro,
+    result = orchestra(
+        vulnerability_type,
+        filter_description=filter_desc,
         n=5,
+        technique_plan_seed=None,  # inserisci un intero per ripetere lo stesso piano
     )
 
-    if risultato["rifiutato"]:
-        print(f"\nGenerazione fallita ({risultato['motivo_rifiuto']}).")
-        print("Vedi agente.log per i dettagli dei tentativi.")
+    if result["rifiutato"]:
+        print(f"\nGenerazione fallita: {result['motivo_rifiuto']}")
     else:
-        offuscamento = risultato["offuscamento"]
-        print(f"\nPayload generati: {len(risultato['generazione'].payloads)}")
-        print(f"Varianti offuscate ottenute: {len(offuscamento.items)}")
-        for item in offuscamento.items:
-            marcatore = " ⚠ etichetta sospetta" if item.technique_plausibile is False else ""
-            print(f"  - [{item.technique}] (da {item.original_id}) {item.obfuscated}{marcatore}")
-        print(f"\nPayload offuscati esportati anche in: {risultato['file_txt']}")
+        generation = result["generazione"]
+        obfuscation = result["offuscamento"]
+        print(f"\nPayload generati: {len(generation.payloads)}")
+        print("Piano delle tecniche:")
+        for payload_id, techniques in result["piano_tecniche"].items():
+            print(f"  - {payload_id}: {', '.join(techniques)} ({len(techniques)} tecniche)")
+        print(f"\nVarianti ottenute: {len(obfuscation.items)}")
+        for item in obfuscation.items:
+            status = "OK" if item.technique_plausibile else "DA VERIFICARE"
+            print(
+                f"  - [{item.original_id}] richieste={item.techniques_requested} "
+                f"rilevate={item.techniques_detected} esito={status}"
+            )
+        print(f"Payload saltati: {result['payload_saltati']}")
+        print(f"Copertura tecniche rilevate: {result['copertura_tecniche_rilevate']}")
+        print(f"\nFile esportato: {result['file_txt']}")

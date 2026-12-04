@@ -1,12 +1,4 @@
-"""
-models.py
----------
-Modello dati condiviso tra i vari agenti dell'architettura
-(Agente Generatore, Agente Offuscatore, Orchestrator).
-
-Tenere queste classi in un modulo a parte evita duplicazioni e rende
-esplicito il "contratto" tra gli stadi della pipeline.
-"""
+"""Modelli dati condivisi tra gli agenti."""
 
 from __future__ import annotations
 
@@ -16,7 +8,7 @@ from typing import Optional
 
 @dataclass
 class PayloadCandidate:
-    """Un singolo payload, cosi' come prodotto dall'Agente Generatore."""
+    """Un singolo payload prodotto dall'Agente Generatore."""
     id: str
     raw: str
     technique_hint: str = ""
@@ -24,13 +16,13 @@ class PayloadCandidate:
 
 @dataclass
 class GenerationResult:
-    """Output completo dell'Agente Generatore per una richiesta."""
+    """Output completo dell'Agente Generatore."""
     vuln_type: str
     context: str
     payloads: list[PayloadCandidate] = field(default_factory=list)
     model: str = ""
     temperature: float = 0.0
-    raw_model_output: str = ""  # utile per debug e documentazione di tesi
+    raw_model_output: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -38,20 +30,19 @@ class GenerationResult:
 
 @dataclass
 class ObfuscatedPayload:
-    """Una singola variante offuscata, collegata al payload originale tramite original_id."""
+    """Variante collegata al payload originale e accompagnata da verifiche."""
     original_id: str
     obfuscated: str
     technique: str = ""
-    # Verifica euristica (non una prova formale) che il contenuto sia coerente
-    # con la tecnica dichiarata in "technique": True/False se l'etichetta
-    # rientra in una categoria riconosciuta e verificabile, None se l'etichetta
-    # non corrisponde a nessuna categoria nota (non verificabile).
     technique_plausibile: Optional[bool] = None
+    # Tecniche assegnate dal planner e tecniche individuate euristicamente.
+    techniques_requested: list[str] = field(default_factory=list)
+    techniques_detected: list[str] = field(default_factory=list)
 
 
 @dataclass
 class ObfuscationResult:
-    """Output completo dell'Agente Offuscatore per un GenerationResult in ingresso."""
+    """Output completo dell'Agente Offuscatore."""
     vuln_type: str
     items: list[ObfuscatedPayload] = field(default_factory=list)
     model: str = ""
