@@ -30,24 +30,26 @@ class GenerationResult:
 
 @dataclass
 class ObfuscatedPayload:
-    """Variante collegata al payload originale e accompagnata da verifiche."""
+    """Variante collegata all'originale e accompagnata da verifiche."""
     original_id: str
     obfuscated: str
     technique: str = ""
     technique_plausibile: Optional[bool] = None
-    # Tecniche assegnate dal planner e tecniche individuate euristicamente.
     techniques_requested: list[str] = field(default_factory=list)
     techniques_detected: list[str] = field(default_factory=list)
+    techniques_failed: list[str] = field(default_factory=list)
 
 
 @dataclass
 class ObfuscationResult:
-    """Output completo dell'Agente Offuscatore."""
+    """Output completo dell'Agente Offuscatore, inclusi gli ID non riusciti."""
     vuln_type: str
     items: list[ObfuscatedPayload] = field(default_factory=list)
     model: str = ""
     temperature: float = 0.0
     raw_model_output: str = ""
+    skipped_payloads: list[str] = field(default_factory=list)
+    failure_reasons: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)

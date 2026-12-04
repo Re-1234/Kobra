@@ -1,11 +1,3 @@
-"""Orchestratore del Generatore e dell'Offuscatore.
-
-La differenza rispetto alla versione precedente e' che il piano delle tecniche
-viene deciso in Python, per payload, prima di interrogare l'Offuscatore. In
-questo modo il modello non deve ricordare le tecniche gia' usate su altri
-payload, anche se le richieste restano una per volta.
-"""
-
 from __future__ import annotations
 
 import json
@@ -17,7 +9,7 @@ from GeneratorAgent import GeneratorAgent, GeneratorAgentConfig
 from Obfuscator_agent import ObfuscatorAgent, ObfuscatorAgentConfig
 from Models import GenerationResult, PayloadCandidate
 from Prompts import build_messages
-from techinique_planner import TECHNIQUES, build_technique_plan
+from techinique_planner import TECHNIQUES, applicable_techniques, build_technique_plan
 
 logger = logging.getLogger(__name__)
 
@@ -183,14 +175,21 @@ def orchestra(
         - {item.original_id for item in obfuscation_result.items}
     )
 
+    candidate_techniques = {
+        payload.id: applicable_techniques(payload)
+        for payload in generation_result.payloads
+    }
+
     return {
         "rifiutato": False,
         "generazione": generation_result,
+        "tecniche_candidabili": candidate_techniques,
         "piano_tecniche": technique_plan,
         "offuscamento": obfuscation_result,
         "copertura_tecniche_rilevate": technique_coverage,
         "numero_tecniche_per_payload": combination_sizes,
         "payload_saltati": missing_ids,
+        "motivi_payload_saltati": obfuscation_result.failure_reasons,
         "file_txt": txt_path,
     }
 
@@ -219,16 +218,21 @@ if __name__ == "__main__":
         generation = result["generazione"]
         obfuscation = result["offuscamento"]
         print(f"\nPayload generati: {len(generation.payloads)}")
+        print("Tecniche candidate per payload:")
+        for payload_id, techniques in result["tecniche_candidabili"].items():
+            print(f"  - {payload_id}: {', '.join(techniques) or 'nessuna'}")
         print("Piano delle tecniche:")
         for payload_id, techniques in result["piano_tecniche"].items():
-            print(f"  - {payload_id}: {', '.join(techniques)} ({len(techniques)} tecniche)")
+            print(f"  - {payload_id}: {', '.join(techniques) or 'nessuna'} ({len(techniques)} tecniche)")
         print(f"\nVarianti ottenute: {len(obfuscation.items)}")
         for item in obfuscation.items:
-            status = "OK" if item.technique_plausibile else "DA VERIFICARE"
+            status = "OK" if item.technique_plausibile is True else "DA VERIFICARE"
             print(
                 f"  - [{item.original_id}] richieste={item.techniques_requested} "
-                f"rilevate={item.techniques_detected} esito={status}"
+                f"rilevate={item.techniques_detected} fallite={item.techniques_failed} esito={status}"
             )
         print(f"Payload saltati: {result['payload_saltati']}")
+        for payload_id, reason in result["motivi_payload_saltati"].items():
+            print(f"  - {payload_id}: {reason}")
         print(f"Copertura tecniche rilevate: {result['copertura_tecniche_rilevate']}")
         print(f"\nFile esportato: {result['file_txt']}")
