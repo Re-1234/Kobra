@@ -21,7 +21,7 @@ from urllib.parse import unquote
 import requests
 
 from Models import GenerationResult, ObfuscatedPayload, ObfuscationResult, PayloadCandidate
-from techinique_planner import (
+from Offuscatore.techinique_planner import (
     TECHNIQUES,
     TECHNIQUE_APPLICATION_ORDER,
     build_technique_plan,
@@ -37,13 +37,12 @@ class ObfuscatorAgentConfig:
     model: str = "llama3.2"
     temperature: float = 0.4
     top_p: float = 0.9
-    max_retries: int = 3
+    max_retries: int = 5          # era 3: più margine per correggersi col feedback
     retry_backoff_seconds: float = 2.0
     request_timeout_seconds: int = 180
     output_dir: str = "output/obfuscated_payloads"
     save_json: bool = False
     retry_on_technique_mismatch: bool = True
-
 
 # ------------------------- parsing HTML statico -----------------------------
 

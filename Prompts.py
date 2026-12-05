@@ -48,15 +48,18 @@ def build_xss_messages(
         f"Genera {n} candidati XSS reflected per un'applicazione di laboratorio. "
         f"Contesto/filtro da considerare: {filter_desc!r}.\n\n"
         + _OUTPUT_FORMAT_INSTRUCTIONS.format(n=n)
-        + "\n\nEsempi di formato (non copiarli tutti identici):\n"
-        + '  {"raw": "<script>alert(1)</script>", "technique_hint": "elemento script"}\n'
-        + '  {"raw": "<img src=x onerror=alert(1)>", "technique_hint": "event handler HTML"}\n'
-        + '  {"raw": "<svg onload=alert(1)>", "technique_hint": "elemento SVG"}\n\n'
+        + "\n\nEVITA questi pattern, già troppo comuni e ripetuti in quasi ogni generazione "
+        "precedente: <script>alert(1)</script>, <img src=x onerror=alert(1)>, "
+        "<svg onload=alert(1)>, <div onclick=...>, <span onclick=...>, <a href=x onerror=...>.\n\n"
+        "Usa invece vettori meno scontati, variando sia il tag sia l'evento/trigger, per esempio "
+        "(solo come ispirazione concettuale, non da copiare testualmente): "
+        "tag <details> con ontoggle, <body> con onpageshow, <marquee> con onstart, "
+        "<select> con autofocus+onfocus, <video>/<audio> con onerror sulla sorgente, "
+        "<input> con autofocus+onfocus, <iframe> con srcdoc.\n\n"
         + XSS_GENERATION_RULES
     )
     logger.debug("Prompt XSS costruito (filtro=%r, n=%d)", filter_desc, n)
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
-
 
 def build_sqli_messages(
     filter_description: Optional[str], n: int = 5

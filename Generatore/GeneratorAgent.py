@@ -22,7 +22,7 @@ from typing import Callable, Optional
 import requests
 
 from Models import PayloadCandidate, GenerationResult
-from payload_validator import PayloadValidator, XSS_GENERATION_RULES
+from Generatore.payload_validator import PayloadValidator, XSS_GENERATION_RULES
 
 logger = logging.getLogger(__name__)
 

@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from payload_quality import assess_xss_payload
+from Report.payload_quality import assess_xss_payload
 
 
 def _get(obj: Any, name: str, default: Any = None) -> Any:
