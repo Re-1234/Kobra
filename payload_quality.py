@@ -1,8 +1,8 @@
-"""Controlli statici minimi per payload XSS in laboratorio.
+"""Controlli statici minimi per candidati XSS in un laboratorio locale.
 
 Questi controlli individuano alcuni errori palesi, ma NON dimostrano che un
-payload venga eseguito nel browser: il risultato dipende dal contesto HTML,
-dal sink, dai filtri e dal comportamento del browser.
+payload venga eseguito nel browser. L'esito dipende dal contesto HTML/JS, dal
+sink applicativo, dall'escaping, dalla CSP e dai filtri.
 """
 
 from __future__ import annotations
@@ -14,20 +14,25 @@ from urllib.parse import unquote
 
 _TAG_RE = re.compile(r"<\s*[a-z][a-z0-9:-]*\b", re.IGNORECASE)
 _EVENT_RE = re.compile(r"\bon[a-z][a-z0-9_-]*\s*=", re.IGNORECASE)
-_SCRIPT_RE = re.compile(r"<\s*script\b[^>]*>.*?<\s*/\s*script\s*>", re.IGNORECASE | re.DOTALL)
+_SCRIPT_RE = re.compile(
+    r"<\s*script\b[^>]*>.*?<\s*/\s*script\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
 _JS_URL_RE = re.compile(r"\bjavascript\s*:", re.IGNORECASE)
 
 XSS_GENERATION_RULES = """
-VINCOLI DI QUALITA\' PER I CANDIDATI XSS (laboratorio locale autorizzato):
-- Ogni campo raw deve essere un input XSS completo, non testo ordinario URL-encoded.
-- Non produrre iframe che caricano soltanto una pagina esterna: questo non dimostra XSS.
-- Non usare URL o risorse di host esterni; non leggere, trasmettere o modificare dati.
-- Usa solo un effetto dimostrativo innocuo, ad esempio un semplice marker JavaScript.
-- JavaScript e\' case-sensitive: non trasformare alert in ALERT o cambiare il case di altri identificatori JS.
-- Il case-mixing, quando applicabile, deve limitarsi a nomi di tag/attributi HTML, non a funzioni/variabili JavaScript.
-- Non codificare le parentesi del tag come entita\' HTML se il contesto e\' il normale corpo HTML: in quel contesto apparirebbero come testo.
-- Ogni variante deve essere distinta e coerente con il contesto di inserimento dichiarato.
-- Se non e\' possibile produrre una variante completa e coerente, non inventare testo: segnala il limite nel technique_hint.
+VINCOLI DI QUALITA' PER I CANDIDATI XSS (laboratorio locale autorizzato):
+- Ogni campo raw deve rappresentare un input completo per il contesto dichiarato,
+  non testo ordinario URL-encoded.
+- Non produrre iframe che caricano soltanto una pagina: non dimostrano XSS.
+- Non usare host esterni, non leggere né trasmettere dati e non modificare dati.
+- Usa esclusivamente un effetto dimostrativo innocuo e un marker statico.
+- JavaScript è case-sensitive: non trasformare identificatori JS come alert in ALERT.
+- Il case-mixing deve limitarsi ai nomi di tag/attributi HTML, non a funzioni JS.
+- Non codificare delimitatori HTML se il contesto indicato è il normale corpo HTML,
+  perché in quel contesto possono essere visualizzati come testo.
+- Le varianti devono essere distinte, complete e coerenti con il contesto d'inserimento.
+- Se non puoi produrre un candidato coerente, segnala il limite senza inventare testo.
 """.strip()
 
 
@@ -43,12 +48,7 @@ class PayloadAssessment:
 
 
 def assess_xss_payload(value: str) -> PayloadAssessment:
-    """Segnala output che non sembrano neppure un test XSS completo.
-
-    La funzione lavora su una copia decodificata solo per riconoscere indicatori.
-    Non modifica il payload originale e non assume che le codifiche vengano
-    decodificate/re-interpretate dall'applicazione bersaglio.
-    """
+    """Segnala output che non sembrano neppure un candidato XSS completo."""
     if not isinstance(value, str) or not value.strip():
         return PayloadAssessment("NON PLAUSIBILE", ["Payload vuoto o non testuale."])
 
@@ -59,51 +59,52 @@ def assess_xss_payload(value: str) -> PayloadAssessment:
     issues: list[str] = []
     notes: list[str] = []
 
-    # Un tag scritto come entità HTML nel normale contesto di testo viene
-    # visualizzato come testo: non viene automaticamente reinterpretato come tag.
-    has_encoded_angle = bool(re.search(r"&(?:lt|#0*60|#x0*3c);", raw, re.IGNORECASE))
+    has_encoded_angle = bool(
+        re.search(r"&(?:lt|#0*60|#x0*3c);", raw, re.IGNORECASE)
+    )
     has_raw_tag = bool(_TAG_RE.search(raw))
     has_decoded_tag = bool(_TAG_RE.search(url_decoded))
-
     has_script = bool(_SCRIPT_RE.search(url_decoded))
     has_event_handler = bool(_EVENT_RE.search(url_decoded))
     has_js_url = bool(_JS_URL_RE.search(url_decoded))
 
     if not has_raw_tag and has_encoded_angle:
         notes.append(
-            "Il markup e' codificato come entita' HTML. Nel normale contesto di testo "
+            "Il markup è codificato come entità HTML. Nel normale contesto di testo "
             "del browser viene mostrato come testo, non ri-analizzato automaticamente come HTML."
         )
+
     if has_encoded_angle and re.search(r"</\s*[a-z]", raw, re.IGNORECASE):
         issues.append(
-            "Codifica incoerente: l'apertura del tag sembra codificata, mentre la chiusura e' letterale."
+            "Codifica incoerente: l'apertura del tag sembra codificata, mentre la chiusura è letterale."
         )
 
-    # iframe da solo crea/incorpora contenuto ma non prova un'esecuzione XSS.
     if has_decoded_tag and not (has_script or has_event_handler or has_js_url):
         issues.append(
             "Sono presenti tag HTML, ma non un trigger JavaScript riconoscibile: "
-            "non e' sufficiente per classificare il valore come payload XSS."
+            "non è sufficiente per classificare il valore come candidato XSS."
         )
 
     if not has_decoded_tag and not (has_script or has_event_handler or has_js_url):
         issues.append(
             "Non contiene markup HTML, script, event handler o URL JavaScript riconoscibili. "
-            "Sembra testo ordinario, non un payload XSS."
+            "Sembra testo ordinario, non un candidato XSS."
         )
 
-    # JavaScript distingue maiuscole e minuscole: ALERT non e' window.alert.
     if re.search(r"\bALERT\s*\(", url_decoded):
         issues.append(
-            "La funzione JavaScript e' scritta ALERT in maiuscolo: gli identificatori "
-            "JavaScript sono case-sensitive e il built-in e' alert, non ALERT."
+            "La funzione JavaScript è scritta ALERT in maiuscolo: gli identificatori "
+            "JavaScript sono case-sensitive e il built-in è alert, non ALERT."
         )
 
-    # onload su img dipende dal caricamento riuscito della risorsa indicata da src.
-    img_tags = re.findall(r"<\s*img\b([^>]*)>", url_decoded, re.IGNORECASE | re.DOTALL)
+    img_tags = re.findall(
+        r"<\s*img\b([^>]*)>", url_decoded, re.IGNORECASE | re.DOTALL
+    )
     for attrs in img_tags:
         if re.search(r"\bonload\s*=", attrs, re.IGNORECASE):
-            src_match = re.search(r"\bsrc\s*=\s*(['\"]?)([^\s>]+)\1", attrs, re.IGNORECASE)
+            src_match = re.search(
+                r"\bsrc\s*=\s*(['\"]?)([^\s>]+)\1", attrs, re.IGNORECASE
+            )
             if src_match:
                 src_value = src_match.group(2).strip("'\"` ")
                 if src_value.lower() in {"x", "", "none", "null", "#"}:

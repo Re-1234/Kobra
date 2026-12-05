@@ -1,14 +1,15 @@
-"""Modelli dati condivisi tra gli agenti."""
+"""Modelli dati condivisi tra Generatore, Offuscatore e Orchestrator."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass, field
 from typing import Optional
 
 
 @dataclass
 class PayloadCandidate:
-    """Un singolo payload prodotto dall'Agente Generatore."""
+    """Un candidato prodotto dall'Agente Generatore."""
+
     id: str
     raw: str
     technique_hint: str = ""
@@ -17,6 +18,7 @@ class PayloadCandidate:
 @dataclass
 class GenerationResult:
     """Output completo dell'Agente Generatore."""
+
     vuln_type: str
     context: str
     payloads: list[PayloadCandidate] = field(default_factory=list)
@@ -30,7 +32,8 @@ class GenerationResult:
 
 @dataclass
 class ObfuscatedPayload:
-    """Variante collegata all'originale e accompagnata da verifiche."""
+    """Variante collegata all'originale e accompagnata da verifiche euristiche."""
+
     original_id: str
     obfuscated: str
     technique: str = ""
@@ -42,7 +45,8 @@ class ObfuscatedPayload:
 
 @dataclass
 class ObfuscationResult:
-    """Output completo dell'Agente Offuscatore, inclusi gli ID non riusciti."""
+    """Output completo dell'Offuscatore, inclusi payload non trasformati."""
+
     vuln_type: str
     items: list[ObfuscatedPayload] = field(default_factory=list)
     model: str = ""

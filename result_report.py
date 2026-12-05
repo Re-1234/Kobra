@@ -27,12 +27,13 @@ def write_result_report(
     generation_result: Any,
     obfuscation_result: Any,
     technique_plan: Optional[dict[str, list[str]]] = None,
+    candidate_techniques: Optional[dict[str, list[str]]] = None,
     output_path: str | Path = "output/risultato.txt",
 ) -> Path:
-    """Scrive input, output, tecniche, payload saltati e controlli statici.
+    """Scrive input, output, piano, verifiche e motivi dei payload saltati.
 
-    Il file ``output/risultato.txt`` viene sovrascritto a ogni esecuzione: in
-    questo modo esiste sempre un unico file con l'ultimo risultato completo.
+    Il percorso predefinito viene sovrascritto a ogni esecuzione per mantenere
+    un unico file risultato aggiornato.
     """
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -42,6 +43,7 @@ def write_result_report(
     generated_payloads = _get(generation_result, "payloads", []) or []
     transformed_items = _get(obfuscation_result, "items", []) or []
     plan = technique_plan or {}
+    candidates = candidate_techniques or {}
 
     transformed_by_id = {
         str(_get(item, "original_id", _get(item, "id", ""))): item
@@ -49,28 +51,22 @@ def write_result_report(
     }
     generated_ids = {str(_get(payload, "id", "")) for payload in generated_payloads}
     skipped_ids = sorted(generated_ids - set(transformed_by_id))
-    skipped_details_raw = _get(obfuscation_result, "skipped_payloads", []) or []
-    skipped_details: dict[str, str] = {}
-    for skipped in skipped_details_raw:
-        skipped_id = str(_get(skipped, "original_id", _get(skipped, "id", "")))
-        reason = str(_get(skipped, "reason", _get(skipped, "motivo", "")))
-        if skipped_id:
-            skipped_details[skipped_id] = reason
+    failure_reasons = _get(obfuscation_result, "failure_reasons", {}) or {}
 
-    lines: list[str] = [
+    lines = [
         "=" * 78,
         "REPORT RISULTATO - GENERAZIONE E OFFUSCAMENTO",
         "=" * 78,
         f"Data esecuzione: {datetime.now().astimezone().isoformat(timespec='seconds')}",
-        f"Tipo vulnerabilita': {vuln_type}",
+        f"Tipo vulnerabilità: {vuln_type}",
         f"Modello generatore: {model}",
         f"Payload generati: {len(generated_payloads)}",
         f"Varianti ottenute: {len(transformed_items)}",
         f"Payload senza variante: {len(skipped_ids)}",
         "",
-        "NOTA: i controlli XSS qui riportati sono statici. Non dimostrano che il payload",
-        "venga eseguito: la verifica definitiva richiede il browser e il contesto reale",
-        "della pagina di test (sink, escaping, CSP e filtri).",
+        "NOTA: i controlli qui riportati sono statici/euristici. Non dimostrano che",
+        "un payload venga eseguito né che superi un filtro. La verifica funzionale",
+        "richiede un browser e un'applicazione di laboratorio autorizzata.",
         "",
     ]
 
@@ -79,14 +75,15 @@ def write_result_report(
         raw = str(_get(payload, "raw", ""))
         item = transformed_by_id.get(payload_id)
         requested = _as_list(plan.get(payload_id))
+        candidate_names = _as_list(candidates.get(payload_id))
         if not requested and item is not None:
             requested = _as_list(_get(item, "techniques_requested", []))
-        detected = _as_list(_get(item, "techniques_detected", [])) if item is not None else []
-        failed = [name for name in requested if name not in detected]
 
         lines.extend([
             "-" * 78,
             f"[{payload_id}]",
+            f"Tecniche candidate: {', '.join(candidate_names) if candidate_names else 'nessuna stimata'}",
+            f"Tecniche pianificate: {', '.join(requested) if requested else 'nessuna'}",
             "PAYLOAD GENERATO:",
             raw or "<vuoto>",
         ])
@@ -94,57 +91,53 @@ def write_result_report(
         if vuln_type.lower() == "xss":
             assessment = assess_xss_payload(raw)
             lines.append(f"Controllo statico originale: {assessment.status}")
-            for problem in assessment.issues:
-                lines.append(f"  ERRORE: {problem}")
-            for note in assessment.notes:
-                lines.append(f"  NOTA: {note}")
+            lines.extend(f"  PROBLEMA: {entry}" for entry in assessment.issues)
+            lines.extend(f"  NOTA: {entry}" for entry in assessment.notes)
 
         if item is None:
+            reason = str(failure_reasons.get(payload_id, "Il payload non è presente tra gli output validati."))
             lines.extend([
                 "STATO OFFUSCAMENTO: NESSUNA VARIANTE OTTENUTA",
-                f"Tecniche pianificate: {', '.join(requested) if requested else 'n/d'}",
-                f"Motivo: {skipped_details.get(payload_id) or 'il payload non compare tra gli output validati dell\'Offuscatore.'}",
+                f"Motivo: {reason}",
             ])
             continue
 
         transformed = str(_get(item, "obfuscated", ""))
-        stored_failed = _as_list(
-            _get(item, "techniques_failed", _get(item, "failed_techniques", []))
-        )
-        if stored_failed:
-            failed = stored_failed
+        detected = _as_list(_get(item, "techniques_detected", []))
+        stored_failed = _as_list(_get(item, "techniques_failed", []))
+        failed = stored_failed or [name for name in requested if name not in detected]
         lines.extend([
             f"Tecniche richieste: {', '.join(requested) if requested else 'n/d'}",
             f"Tecniche rilevate: {', '.join(detected) if detected else 'nessuna'}",
             f"Tecniche non rilevate: {', '.join(failed) if failed else 'nessuna'}",
             "PAYLOAD TRASFORMATO:",
             transformed or "<vuoto>",
-            f"Esito euristico tecniche: {'PARZIALE' if failed else 'COERENTE'}",
+            f"Esito euristico delle tecniche: {'PARZIALE' if failed else 'COERENTE'}",
         ])
 
         if vuln_type.lower() == "xss":
             assessment = assess_xss_payload(transformed)
             lines.append(f"Controllo statico trasformato: {assessment.status}")
-            for problem in assessment.issues:
-                lines.append(f"  ERRORE: {problem}")
-            for note in assessment.notes:
-                lines.append(f"  NOTA: {note}")
+            lines.extend(f"  PROBLEMA: {entry}" for entry in assessment.issues)
+            lines.extend(f"  NOTA: {entry}" for entry in assessment.notes)
 
+        if failure_reasons.get(payload_id):
+            lines.append(f"Nota sui passaggi: {failure_reasons[payload_id]}")
+
+    all_detected = sorted({
+        name
+        for item in transformed_items
+        for name in _as_list(_get(item, "techniques_detected", []))
+    })
     lines.extend([
         "",
         "=" * 78,
         "RIEPILOGO",
         "=" * 78,
         f"ID senza variante: {', '.join(skipped_ids) if skipped_ids else 'nessuno'}",
+        f"Copertura tecniche rilevate: {', '.join(all_detected) if all_detected else 'nessuna'}",
+        "",
     ])
-
-    all_detected = sorted({
-        technique
-        for item in transformed_items
-        for technique in _as_list(_get(item, "techniques_detected", []))
-    })
-    lines.append(f"Copertura tecniche rilevate: {', '.join(all_detected) if all_detected else 'nessuna'}")
-    lines.append("")
 
     output.write_text("\n".join(lines), encoding="utf-8")
     return output
