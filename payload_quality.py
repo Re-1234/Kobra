@@ -35,6 +35,14 @@ VINCOLI DI QUALITA' PER I CANDIDATI XSS (laboratorio locale autorizzato):
 - Se non puoi produrre un candidato coerente, segnala il limite senza inventare testo.
 """.strip()
 
+from payload_validator import (
+    XSS_GENERATION_RULES,
+    PayloadAssessment,
+    assess_xss_payload,
+)
+
+__all__ = ["XSS_GENERATION_RULES", "PayloadAssessment", "assess_xss_payload"]
+
 
 @dataclass
 class PayloadAssessment:
