@@ -1,9 +1,8 @@
 """Agente Offuscatore con trasformazioni sequenziali e retry correttivi.
 
-Ogni tecnica pianificata viene richiesta in una chiamata distinta. Questo evita
-che il modello debba realizzare una combinazione complessa tutta in una volta.
-Le trasformazioni non riuscite vengono registrate, mentre quelle riuscite
-vengono mantenute: un singolo fallimento non elimina l'intero payload.
+Ogni tecnica pianificata viene richiesta in una chiamata LLM distinta. I
+successi parziali vengono conservati; i fallimenti sono registrati nel risultato.
+I controlli sono euristici: non dimostrano l'esecuzione o l'equivalenza semantica.
 """
 
 from __future__ import annotations
@@ -22,140 +21,20 @@ from urllib.parse import unquote
 
 import requests
 
-from Models import GenerationResult, PayloadCandidate, ObfuscatedPayload, ObfuscationResult
-from techinique_planner import TECHNIQUES, TECHNIQUE_APPLICATION_ORDER, build_technique_plan
+from Models import (
+    GenerationResult,
+    ObfuscatedPayload,
+    ObfuscationResult,
+    PayloadCandidate,
+)
+from techinique_planner import (
+    TECHNIQUES,
+    TECHNIQUE_APPLICATION_ORDER,
+    build_technique_plan,
+    normalise_technique_name,
+)
 
 logger = logging.getLogger(__name__)
-
-_CARATTERI_FINALI_SOSPETTI = ("=", "-", ":", "&", "%")
-
-
-def _canonical_technique(value: str) -> Optional[str]:
-    text = value.strip().lower().replace("_", "-")
-    if not text:
-        return None
-    if "case" in text or "maiusc" in text or "minusc" in text:
-        return "case-mixing"
-    if "attribut" in text or "attribute" in text:
-        return "attribute-usage"
-    if "encod" in text or "entity" in text or "unicode" in text:
-        return "encoding"
-    if "template" in text or "backtick" in text:
-        return "template-literal"
-    if "concaten" in text or "dinamic" in text or "dynamic" in text:
-        return "concatenation"
-    return None
-
-
-def _parse_technique_hint(technique_hint: Optional[str]) -> list[str]:
-    if not technique_hint:
-        return []
-    parts = re.split(r"\s*[;|]\s*", technique_hint)
-    result: list[str] = []
-    for part in parts:
-        canonical = _canonical_technique(part)
-        if canonical and canonical not in result:
-            result.append(canonical)
-    return result
-
-
-def _decode_common_encodings(value: str) -> str:
-    previous = value
-    for _ in range(2):
-        current = unquote(html.unescape(previous))
-        if current == previous:
-            break
-        previous = current
-    return previous
-
-
-def _detect_techniques(original: str, transformed: str) -> list[str]:
-    """Rileva indicatori testuali delle tecniche; non verifica la semantica."""
-    detected: list[str] = []
-
-    encoded_pattern = re.compile(
-        r"(?:&#(?:x[0-9a-f]+|[0-9]+);|&(?:lt|gt|quot|apos);|%[0-9a-f]{2}|\\u[0-9a-f]{4})",
-        re.IGNORECASE,
-    )
-    if len(encoded_pattern.findall(transformed)) > len(encoded_pattern.findall(original)):
-        detected.append("encoding")
-
-    if transformed.count("`") > original.count("`"):
-        detected.append("template-literal")
-
-    if transformed.count("+") > original.count("+"):
-        detected.append("concatenation")
-
-    event_attr = re.compile(r"\bon[a-z][a-z0-9_-]*\s*=", re.IGNORECASE)
-    original_attrs = {m.group(0).lower() for m in event_attr.finditer(original)}
-    transformed_attrs = {m.group(0).lower() for m in event_attr.finditer(transformed)}
-    tag_pattern = re.compile(r"<\s*([a-z][a-z0-9:-]*)\b", re.IGNORECASE)
-    original_tags = {m.group(1).lower() for m in tag_pattern.finditer(original)}
-    transformed_tags = {m.group(1).lower() for m in tag_pattern.finditer(transformed)}
-    introduced_non_script_tag = any(
-        tag != "script" for tag in (transformed_tags - original_tags)
-    )
-    has_event_attribute = bool(transformed_attrs)
-    if has_event_attribute and (
-        (transformed_attrs - original_attrs)
-        or introduced_non_script_tag
-        or ("script" in original_tags and "script" not in transformed_tags)
-    ):
-        detected.append("attribute-usage")
-
-    decoded_original = _decode_common_encodings(original)
-    decoded_transformed = _decode_common_encodings(transformed)
-    matcher = difflib.SequenceMatcher(
-        a=decoded_original.lower(),
-        b=decoded_transformed.lower(),
-        autojunk=False,
-    )
-    case_changed = False
-    for block in matcher.get_matching_blocks():
-        for offset in range(block.size):
-            a_char = decoded_original[block.a + offset]
-            b_char = decoded_transformed[block.b + offset]
-            if a_char != b_char and a_char.lower() == b_char.lower() and a_char.isalpha():
-                case_changed = True
-                break
-        if case_changed:
-            break
-    if case_changed:
-        detected.append("case-mixing")
-
-    return [technique for technique in TECHNIQUES if technique in detected]
-
-
-def _conta_aperture_chiusure_tag(testo: str) -> tuple[int, int]:
-    testo_minuscolo = testo.lower()
-    aperture = (
-        testo.count("<")
-        + testo_minuscolo.count("&lt;")
-        + testo.count("&#60;")
-        + testo_minuscolo.count("&#x3c;")
-    )
-    chiusure = (
-        testo.count(">")
-        + testo_minuscolo.count("&gt;")
-        + testo.count("&#62;")
-        + testo_minuscolo.count("&#x3e;")
-    )
-    return aperture, chiusure
-
-
-def _validate_payload_shape(payload: str, original: str) -> None:
-    if not isinstance(payload, str) or not payload.strip():
-        raise ValueError("Il payload restituito e' vuoto o non testuale")
-    if payload.strip() == original.strip():
-        raise ValueError("Payload restituito senza trasformazioni")
-    if "<" in original:
-        openings, closings = _conta_aperture_chiusure_tag(payload)
-        if openings != closings:
-            raise ValueError("Tag HTML non bilanciati: probabile troncamento")
-    if payload.count('"') % 2 or payload.count("'") % 2:
-        raise ValueError("Virgolette non bilanciate: probabile troncamento")
-    if payload.rstrip().endswith(_CARATTERI_FINALI_SOSPETTI):
-        raise ValueError("Il payload termina con un carattere che suggerisce un troncamento")
 
 
 @dataclass
@@ -172,12 +51,121 @@ class ObfuscatorAgentConfig:
     retry_on_technique_mismatch: bool = True
 
 
+# -------------------------- normalizzazione e validazione ------------------
+
+
+def _parse_technique_hint(technique_hint: Optional[str]) -> list[str]:
+    if not technique_hint:
+        return []
+    parts = re.split(r"\s*[;|]\s*", technique_hint)
+    result: list[str] = []
+    for part in parts:
+        if not part.strip():
+            continue
+        canonical = normalise_technique_name(part)
+        if canonical not in result:
+            result.append(canonical)
+    return result
+
+
+def _decode_common_encodings(value: str) -> str:
+    """Decodifica un numero limitato di livelli solo per il confronto euristico."""
+    previous = value
+    for _ in range(2):
+        current = unquote(html.unescape(previous))
+        if current == previous:
+            break
+        previous = current
+    return previous
+
+
+def _detect_techniques(original: str, transformed: str) -> list[str]:
+    """Rileva indicatori superficiali delle tecniche, non la loro semantica."""
+    detected: set[str] = set()
+
+    encoded_pattern = re.compile(
+        r"(?:&#(?:x[0-9a-f]+|[0-9]+);|&(?:lt|gt|quot|apos);|%[0-9a-f]{2}|\\u[0-9a-f]{4})",
+        re.IGNORECASE,
+    )
+    if len(encoded_pattern.findall(transformed)) > len(encoded_pattern.findall(original)):
+        detected.add("encoding")
+
+    if transformed.count("`") > original.count("`"):
+        detected.add("template-literal")
+
+    if transformed.count("+") > original.count("+"):
+        detected.add("concatenation")
+
+    event_attr = re.compile(r"\bon[a-z][a-z0-9_-]*\s*=", re.IGNORECASE)
+    original_attrs = {match.group(0).lower() for match in event_attr.finditer(original)}
+    transformed_attrs = {match.group(0).lower() for match in event_attr.finditer(transformed)}
+
+    tag_pattern = re.compile(r"<\s*([a-z][a-z0-9:-]*)\b", re.IGNORECASE)
+    original_tags = {match.group(1).lower() for match in tag_pattern.finditer(original)}
+    transformed_tags = {match.group(1).lower() for match in tag_pattern.finditer(transformed)}
+    introduced_non_script_tag = any(
+        tag != "script" for tag in transformed_tags - original_tags
+    )
+    if transformed_attrs and (
+        transformed_attrs - original_attrs
+        or introduced_non_script_tag
+        or ("script" in original_tags and "script" not in transformed_tags)
+    ):
+        detected.add("attribute-usage")
+
+    # Il confronto ignora prima le differenze di encoding, poi cerca cambi di
+    # maiuscole/minuscole nelle parti di testo rimaste allineabili.
+    decoded_original = _decode_common_encodings(original)
+    decoded_transformed = _decode_common_encodings(transformed)
+    matcher = difflib.SequenceMatcher(
+        a=decoded_original.lower(),
+        b=decoded_transformed.lower(),
+        autojunk=False,
+    )
+    for block in matcher.get_matching_blocks():
+        changed = False
+        for offset in range(block.size):
+            left = decoded_original[block.a + offset]
+            right = decoded_transformed[block.b + offset]
+            if left != right and left.lower() == right.lower() and left.isalpha():
+                changed = True
+                break
+        if changed:
+            detected.add("case-mixing")
+            break
+
+    return [name for name in TECHNIQUES if name in detected]
+
+
+def _validate_payload_shape(payload: str, original: str, vuln_type: str) -> None:
+    if not isinstance(payload, str) or not payload.strip():
+        raise ValueError("Il payload restituito è vuoto o non testuale")
+    if payload.strip() == original.strip():
+        raise ValueError("Payload restituito senza trasformazioni")
+
+    if vuln_type.lower() == "xss":
+        decoded = _decode_common_encodings(payload)
+        # Controllo euristico dei delimitatori, applicato solo se l'originale
+        # conteneva markup HTML. Non è un parser HTML completo.
+        if re.search(r"<\s*[a-z]", original, re.IGNORECASE):
+            if decoded.count("<") != decoded.count(">"):
+                raise ValueError("Delimitatori HTML non bilanciati: possibile output troncato")
+
+    if payload.count('"') % 2 or payload.count("'") % 2:
+        raise ValueError("Virgolette non bilanciate: possibile output troncato")
+
+
+# ------------------------------- agente ------------------------------------
+
+
 class ObfuscatorAgent:
     def __init__(
         self,
         config: ObfuscatorAgentConfig,
         prompt_builder: Callable[[list[PayloadCandidate], Optional[str]], list[dict]],
     ):
+        if config.max_retries < 1:
+            raise ValueError("max_retries deve essere almeno 1")
         self.config = config
         self.prompt_builder = prompt_builder
         self._last_raw_output = ""
@@ -187,7 +175,7 @@ class ObfuscatorAgent:
     def _append_correction(
         messages: list[dict], raw_output: str, reason: str, technique: str
     ) -> list[dict]:
-        corrected = list(messages)
+        corrected = [dict(message) for message in messages]
         if raw_output:
             corrected.append({"role": "assistant", "content": raw_output})
         corrected.append(
@@ -195,12 +183,12 @@ class ObfuscatorAgent:
                 "role": "user",
                 "content": (
                     f"La risposta precedente non ha superato la validazione: {reason}. "
-                    f"La tecnica richiesta per questa singola operazione e' {technique!r}. "
-                    "Riprova applicando realmente questa trasformazione al valore ricevuto; "
-                    "non limitarti a cambiare l'etichetta e non restituire il valore invariato. "
-                    "Se la trasformazione non e' compatibile con il valore, dichiaralo nel campo "
-                    "technique e non inventare una trasformazione. Restituisci esclusivamente "
-                    "il JSON nel formato richiesto, mantenendo lo stesso original_id."
+                    f"La singola tecnica richiesta è {technique!r}. "
+                    "Correggi il valore ricevuto applicando questa sola trasformazione, "
+                    "senza modificare il significato previsto e senza cambiare l'ID. "
+                    "Non dichiarare una tecnica se non è riconoscibile nell'output. "
+                    "Se la tecnica non è applicabile, restituisci il valore invariato e "
+                    "spiega il limite nel campo technique. Restituisci solo il JSON richiesto."
                 ),
             }
         )
@@ -211,15 +199,17 @@ class ObfuscatorAgent:
         generation_result: GenerationResult,
         technique_hint: Optional[str] = None,
     ) -> ObfuscationResult:
-        """Applica una singola tecnica e usa feedback correttivo sui retry."""
+        """Applica una singola tecnica a un singolo payload, con retry correttivi."""
         if len(generation_result.payloads) != 1:
             raise ValueError(
-                "obfuscate() richiede esattamente un payload: usare obfuscate_each() per un lotto"
+                "obfuscate() richiede esattamente un payload; usare obfuscate_each() per un lotto"
             )
 
         requested = _parse_technique_hint(technique_hint)
         if len(requested) != 1:
-            raise ValueError("obfuscate() richiede una sola tecnica per chiamata")
+            raise ValueError("obfuscate() richiede esattamente una tecnica per chiamata")
+
+        payload = generation_result.payloads[0]
         technique = requested[0]
         messages = self.prompt_builder(generation_result.payloads, technique)
         last_error: Optional[Exception] = None
@@ -230,26 +220,18 @@ class ObfuscatorAgent:
                 raw_output = self._call_ollama(messages)
                 self._last_raw_output = raw_output
                 result = self._parse_output(raw_output, generation_result, requested)
-
-                mismatches = [
-                    item for item in result.items
-                    if item.technique_plausibile is not True
-                ]
-                if mismatches:
-                    details = "; ".join(
-                        f"{item.original_id}: richiesta={item.techniques_requested}, "
-                        f"indicatori={item.techniques_detected}"
-                        for item in mismatches
-                    )
+                item = result.items[0]
+                if item.technique_plausibile is not True:
                     raise ValueError(
-                        "la tecnica richiesta non e' stata riconosciuta nell'output (" + details + ")"
+                        f"tecnica {technique!r} non riconosciuta; "
+                        f"indicatori rilevati={item.techniques_detected}"
                     )
 
                 if self.config.save_json:
                     self._persist(result)
                 logger.info(
                     "Tecnica applicata: payload=%s tecnica=%s tentativo=%d",
-                    generation_result.payloads[0].id,
+                    payload.id,
                     technique,
                     attempt,
                 )
@@ -261,12 +243,13 @@ class ObfuscatorAgent:
                     "Tentativo %d/%d fallito per payload=%s tecnica=%s: %s",
                     attempt,
                     self.config.max_retries,
-                    generation_result.payloads[0].id,
+                    payload.id,
                     technique,
                     exc,
                 )
                 if attempt < self.config.max_retries:
-                    messages = self._append_correction(messages, raw_output, str(exc), technique)
+                    if self.config.retry_on_technique_mismatch:
+                        messages = self._append_correction(messages, raw_output, str(exc), technique)
                     time.sleep(self.config.retry_backoff_seconds * attempt)
 
             except requests.RequestException as exc:
@@ -275,7 +258,7 @@ class ObfuscatorAgent:
                     "Tentativo %d/%d fallito (errore Ollama) per payload=%s: %s",
                     attempt,
                     self.config.max_retries,
-                    generation_result.payloads[0].id,
+                    payload.id,
                     exc,
                 )
                 if attempt < self.config.max_retries:
@@ -283,7 +266,7 @@ class ObfuscatorAgent:
 
         raise RuntimeError(
             f"Tecnica {technique!r} non applicata dopo {self.config.max_retries} tentativi "
-            f"per payload={generation_result.payloads[0].id}"
+            f"per payload={payload.id}"
         ) from last_error
 
     def obfuscate_each(
@@ -293,45 +276,54 @@ class ObfuscatorAgent:
         technique_plan: Optional[dict[str, list[str]]] = None,
         plan_seed: Optional[int] = None,
     ) -> ObfuscationResult:
-        """Applica in sequenza una tecnica per chiamata, mantenendo i successi parziali."""
+        """Applica in sequenza le tecniche assegnate, conservando i successi parziali."""
         if not generation_result.payloads:
             raise ValueError("generation_result non contiene payload da offuscare")
 
-        if technique_plan is None and technique_hint is None:
-            technique_plan = build_technique_plan(generation_result.payloads, seed=plan_seed)
-        elif technique_plan is None and technique_hint is not None:
-            requested_manual = _parse_technique_hint(technique_hint)
-            if not requested_manual:
-                raise ValueError(f"technique_hint non riconosciuto: {technique_hint!r}")
-            technique_plan = {
-                payload.id: requested_manual for payload in generation_result.payloads
-            }
+        if technique_plan is None:
+            if technique_hint:
+                manual = _parse_technique_hint(technique_hint)
+                if not manual:
+                    raise ValueError(f"technique_hint non riconosciuto: {technique_hint!r}")
+                technique_plan = {payload.id: list(manual) for payload in generation_result.payloads}
+            else:
+                technique_plan = build_technique_plan(
+                    generation_result.payloads,
+                    seed=plan_seed,
+                    vuln_type=generation_result.vuln_type,
+                )
 
-        technique_plan = technique_plan or {}
+        valid_ids = {payload.id for payload in generation_result.payloads}
+        unknown_ids = set(technique_plan) - valid_ids
+        if unknown_ids:
+            raise ValueError(f"Il piano contiene ID non presenti nella generazione: {sorted(unknown_ids)}")
+
         all_items: list[ObfuscatedPayload] = []
         raw_outputs: list[str] = []
         skipped_payloads: list[str] = []
         failure_reasons: dict[str, str] = {}
 
         for payload in generation_result.payloads:
-            requested = technique_plan.get(payload.id, [])
+            requested_raw = technique_plan.get(payload.id, [])
+            requested: list[str] = []
+            for name in requested_raw:
+                canonical = normalise_technique_name(name)
+                if canonical not in requested:
+                    requested.append(canonical)
             requested = [name for name in TECHNIQUES if name in requested]
 
             if not requested:
                 skipped_payloads.append(payload.id)
                 failure_reasons[payload.id] = "nessuna tecnica candidata/applicabile assegnata"
-                logger.warning("Payload %s saltato: nessuna tecnica applicabile nel piano", payload.id)
+                logger.warning("Payload %s saltato: piano senza tecniche", payload.id)
                 continue
 
-            # Un solo passo per chiamata: riduce la complessita' del compito per
-            # il modello. L'ordine e' fissato per rendere gli esperimenti coerenti.
             sequence = [name for name in TECHNIQUE_APPLICATION_ORDER if name in requested]
             current_text = payload.raw
             failed_steps: list[str] = []
-            successful_steps: list[str] = []
 
             logger.info(
-                "Piano offuscamento payload=%s tecniche=%s (applicazione sequenziale)",
+                "Piano offuscamento payload=%s tecniche=%s (sequenziale)",
                 payload.id,
                 sequence,
             )
@@ -351,9 +343,7 @@ class ObfuscatorAgent:
                 )
                 try:
                     step_result = self.obfuscate(single_result, technique_hint=technique)
-                    step_item = step_result.items[0]
-                    current_text = step_item.obfuscated
-                    successful_steps.append(technique)
+                    current_text = step_result.items[0].obfuscated
                     if step_result.raw_model_output:
                         raw_outputs.append(step_result.raw_model_output)
                 except RuntimeError as exc:
@@ -366,33 +356,19 @@ class ObfuscatorAgent:
                         technique,
                         exc,
                     )
-                    # Non si elimina l'intero payload: si provano comunque
-                    # le altre tecniche assegnate.
 
             if current_text.strip() == payload.raw.strip():
                 skipped_payloads.append(payload.id)
-                detail = (
+                failure_reasons[payload.id] = (
                     "nessuna trasformazione riuscita; tecniche fallite: "
                     + (", ".join(failed_steps) if failed_steps else "nessuna")
                 )
-                failure_reasons[payload.id] = detail
-                logger.warning("Payload %s non esportato: %s", payload.id, detail)
+                logger.warning("Payload %s non esportato: %s", payload.id, failure_reasons[payload.id])
                 continue
 
-            # La verifica finale confronta l'output complessivo con l'originale.
-            # Non si limita a sommare le etichette dei singoli passaggi.
             detected_final = _detect_techniques(payload.raw, current_text)
             failed_final = [name for name in requested if name not in detected_final]
             plausible = not failed_final
-
-            if failed_final:
-                logger.warning(
-                    "Verifica finale payload=%s: richieste=%s, rilevate=%s, mancanti=%s",
-                    payload.id,
-                    requested,
-                    detected_final,
-                    failed_final,
-                )
 
             all_items.append(
                 ObfuscatedPayload(
@@ -411,7 +387,7 @@ class ObfuscatorAgent:
                     "passaggi non riusciti: " + ", ".join(failed_steps)
                 )
 
-        result = ObfuscationResult(
+        return ObfuscationResult(
             vuln_type=generation_result.vuln_type,
             items=all_items,
             model=self.config.model,
@@ -420,10 +396,9 @@ class ObfuscatorAgent:
             skipped_payloads=skipped_payloads,
             failure_reasons=failure_reasons,
         )
-        return result
 
     def _call_ollama(self, messages: list[dict]) -> str:
-        url = f"{self.config.ollama_host}/api/chat"
+        url = f"{self.config.ollama_host.rstrip('/')}/api/chat"
         body = {
             "model": self.config.model,
             "messages": messages,
@@ -437,7 +412,10 @@ class ObfuscatorAgent:
         response = requests.post(url, json=body, timeout=self.config.request_timeout_seconds)
         response.raise_for_status()
         data = response.json()
-        return data["message"]["content"]
+        try:
+            return data["message"]["content"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError("Risposta Ollama priva di message.content") from exc
 
     def _parse_output(
         self,
@@ -447,60 +425,44 @@ class ObfuscatorAgent:
     ) -> ObfuscationResult:
         parsed = json.loads(raw_output)
         items_raw = parsed.get("obfuscated")
-        if not isinstance(items_raw, list) or not items_raw:
-            raise ValueError("Il campo 'obfuscated' manca o non e' una lista non vuota")
-
+        if not isinstance(items_raw, list) or len(items_raw) != 1:
+            raise ValueError("Il campo 'obfuscated' deve contenere esattamente un elemento")
         if len(generation_result.payloads) != 1:
-            raise ValueError("Il parser dell'offuscatore si aspetta un solo payload")
+            raise ValueError("Il parser dell'Offuscatore si aspetta un solo payload")
 
         original_payload = generation_result.payloads[0]
         valid_id = original_payload.id
-        items: list[ObfuscatedPayload] = []
-        seen_ids: set[str] = set()
-        requested = requested_techniques or []
-
-        for index, item in enumerate(items_raw):
-            if not isinstance(item, dict) or "original_id" not in item or "obfuscated" not in item:
-                raise ValueError(f"Formato elemento non riconosciuto all'indice {index}: {item!r}")
-
-            original_id = str(item["original_id"])
-            if original_id != valid_id:
-                raise ValueError(
-                    f"original_id={original_id!r} non corrisponde all'ID atteso {valid_id!r}"
-                )
-            if original_id in seen_ids:
-                raise ValueError(f"original_id={original_id!r} compare piu' volte")
-            seen_ids.add(original_id)
-
-            obfuscated_text = item["obfuscated"]
-            _validate_payload_shape(obfuscated_text, original_payload.raw)
-            detected = _detect_techniques(original_payload.raw, obfuscated_text)
-
-            technique_label = item.get("technique", "")
-            if isinstance(technique_label, list):
-                technique_label = " + ".join(str(value) for value in technique_label)
-            if not isinstance(technique_label, str):
-                technique_label = str(technique_label)
-
-            plausible = all(name in detected for name in requested) if requested else None
-            items.append(
-                ObfuscatedPayload(
-                    original_id=original_id,
-                    obfuscated=obfuscated_text,
-                    technique=" + ".join(detected) if detected else technique_label,
-                    technique_plausibile=plausible,
-                    techniques_requested=list(requested),
-                    techniques_detected=detected,
-                    techniques_failed=[name for name in requested if name not in detected],
-                )
+        item = items_raw[0]
+        if not isinstance(item, dict) or "original_id" not in item or "obfuscated" not in item:
+            raise ValueError(f"Formato elemento non riconosciuto: {item!r}")
+        if str(item["original_id"]) != valid_id:
+            raise ValueError(
+                f"original_id={item['original_id']!r} non corrisponde all'ID atteso {valid_id!r}"
             )
 
-        if seen_ids != {valid_id}:
-            raise ValueError(f"Output incompleto: atteso ID {valid_id!r}, ricevuti {sorted(seen_ids)}")
+        obfuscated_text = item["obfuscated"]
+        if not isinstance(obfuscated_text, str):
+            raise ValueError("Il campo 'obfuscated' deve essere una stringa")
+        _validate_payload_shape(obfuscated_text, original_payload.raw, generation_result.vuln_type)
+
+        requested = requested_techniques or []
+        detected = _detect_techniques(original_payload.raw, obfuscated_text)
+        failed = [name for name in requested if name not in detected]
+        plausible: Optional[bool] = all(name in detected for name in requested) if requested else None
 
         return ObfuscationResult(
             vuln_type=generation_result.vuln_type,
-            items=items,
+            items=[
+                ObfuscatedPayload(
+                    original_id=valid_id,
+                    obfuscated=obfuscated_text,
+                    technique=" + ".join(detected) or str(item.get("technique", "")),
+                    technique_plausibile=plausible,
+                    techniques_requested=list(requested),
+                    techniques_detected=detected,
+                    techniques_failed=failed,
+                )
+            ],
             model=self.config.model,
             temperature=self.config.temperature,
             raw_model_output=raw_output,
@@ -514,13 +476,9 @@ class ObfuscatorAgent:
         logger.info("Risultato salvato in %s (%d varianti)", path, len(result.items))
 
     def export_to_txt(self, result: ObfuscationResult, path: Optional[str] = None) -> Path:
-        if path is None:
-            filename = f"{result.vuln_type}_obfuscated_{uuid.uuid4().hex[:8]}.txt"
-            output_path = Path(self.config.output_dir) / filename
-        else:
-            output_path = Path(path)
+        """Esporta una copia sintetica; Orchestrator usa invece result_report.py."""
+        output_path = Path(path) if path else Path("output") / "risultato.txt"
         output_path.parent.mkdir(parents=True, exist_ok=True)
-
         with output_path.open("w", encoding="utf-8") as file:
             for item in result.items:
                 status = "OK" if item.technique_plausibile is True else "DA VERIFICARE"
@@ -532,6 +490,4 @@ class ObfuscatorAgent:
                     f"| non riconosciute: {failed} | {status}\n"
                 )
                 file.write(f"{item.obfuscated}\n\n")
-
-        logger.info("Payload esportati in %s (%d voci)", output_path, len(result.items))
         return output_path
