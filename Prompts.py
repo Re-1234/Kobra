@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from payload_quality import XSS_GENERATION_RULES
+from Report.payload_quality import XSS_GENERATION_RULES
 
 logger = logging.getLogger(__name__)
 

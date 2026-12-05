@@ -1,4 +1,8 @@
-"""Modelli dati condivisi tra Generatore, Offuscatore e Orchestrator."""
+"""Modelli dati condivisi tra gli agenti del progetto Kobra.
+
+Questa versione mantiene compatibilita' con l'ObfuscatorAgent che produce
+anche la lista dei payload saltati e le motivazioni dei fallimenti.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +12,7 @@ from typing import Optional
 
 @dataclass
 class PayloadCandidate:
-    """Un candidato prodotto dall'Agente Generatore."""
+    """Un singolo payload prodotto dall'Agente Generatore."""
 
     id: str
     raw: str
@@ -32,7 +36,7 @@ class GenerationResult:
 
 @dataclass
 class ObfuscatedPayload:
-    """Variante collegata all'originale e accompagnata da verifiche euristiche."""
+    """Variante offuscata collegata al payload originale."""
 
     original_id: str
     obfuscated: str
@@ -45,14 +49,16 @@ class ObfuscatedPayload:
 
 @dataclass
 class ObfuscationResult:
-    """Output completo dell'Offuscatore, inclusi payload non trasformati."""
+    """Output dell'Agente Offuscatore, inclusi payload saltati e fallimenti."""
 
     vuln_type: str
     items: list[ObfuscatedPayload] = field(default_factory=list)
     model: str = ""
     temperature: float = 0.0
     raw_model_output: str = ""
+    # ID dei payload per cui nessuna trasformazione e' stata completata.
     skipped_payloads: list[str] = field(default_factory=list)
+    # Motivazione associata a ciascun payload/ID saltato.
     failure_reasons: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:

@@ -7,13 +7,12 @@ import logging
 from functools import partial
 from typing import Callable, Optional
 
-from GeneratorAgent import GeneratorAgent, GeneratorAgentConfig
+from Generatore.GeneratorAgent import GeneratorAgent, GeneratorAgentConfig
 from Models import GenerationResult, PayloadCandidate
-from Obfuscator_agent import ObfuscatorAgent, ObfuscatorAgentConfig
+from Offuscatore.Obfuscator_agent import ObfuscatorAgent, ObfuscatorAgentConfig
 from Prompts import build_messages
-from result_report import write_result_report
-from techinique_planner import (
-    TECHNIQUES,
+from Report.result_report import write_result_report
+from Offuscatore.techinique_planner import (
     applicable_techniques,
     build_technique_plan,
     normalise_technique_name,

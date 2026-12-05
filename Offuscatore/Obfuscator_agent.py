@@ -477,7 +477,7 @@ class ObfuscatorAgent:
 
     def export_to_txt(self, result: ObfuscationResult, path: Optional[str] = None) -> Path:
         """Esporta una copia sintetica; Orchestrator usa invece result_report.py."""
-        output_path = Path(path) if path else Path("output") / "risultato.txt"
+        output_path = Path(path) if path else Path("../output") / "risultato.txt"
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with output_path.open("w", encoding="utf-8") as file:
             for item in result.items:
