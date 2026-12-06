@@ -42,10 +42,9 @@ _SQLI_VULN_NAMES = {"sqli", "sql-injection", "sql_injection"}
 
 # Il contesto SQLi fissato nel prompt è:
 # SELECT * FROM articoli WHERE id = 'INPUT'
-# Il candidato deve chiudere la stringa e contenere una struttura SQL
-# riconoscibile FUORI dalle stringhe/commenti. Il controllo è euristico:
-# non sostituisce un parser specifico del DBMS né un test nel laboratorio.
-_SQLI_BREAKOUT_RE = re.compile(r"^\s*'")
+# L'apice di apertura è già presente PRIMA di INPUT. Il valore sostitutivo
+# deve quindi iniziare con il contenuto del campo, non con un altro apice.
+# La validazione controlla poi la query ricostruita e resta euristica.
 _SQLI_TOKEN_RE = re.compile(
     r"[A-Za-z_][A-Za-z0-9_$]*|\d+(?:\.\d+)?|<=|>=|<>|!=|[;=<>()+*/%,.-]"
 )
@@ -53,8 +52,10 @@ _SQLI_BOOLEAN_OPERATORS = {"AND", "OR"}
 
 
 def _strip_sql_strings_and_comments(source: str) -> tuple[str, Optional[str], bool]:
-    """Rimuove stringhe/commenti da un frammento SQL e segnala chiusure rotte.
+    """Sostituisce le stringhe con un segnaposto e rimuove i commenti.
 
+    Il segnaposto SQL_LITERAL permette al controllo successivo di riconoscere
+    una stringa come operando senza scambiarne il contenuto per codice SQL.
     È uno scanner lessicale conservativo, non un parser SQL completo.
     """
     output: list[str] = []
@@ -83,15 +84,15 @@ def _strip_sql_strings_and_comments(source: str) -> tuple[str, Optional[str], bo
                 index += 1
             elif char == "'":
                 state = "single_quote"
-                output.append(" ")
+                output.append(" SQL_LITERAL ")
                 index += 1
             elif char == '"':
                 state = "double_quote"
-                output.append(" ")
+                output.append(" SQL_QUOTED ")
                 index += 1
             elif char == "`":
                 state = "backtick"
-                output.append(" ")
+                output.append(" SQL_QUOTED ")
                 index += 1
             else:
                 output.append(char)
@@ -151,74 +152,73 @@ def _strip_sql_strings_and_comments(source: str) -> tuple[str, Optional[str], bo
 
 
 def _sqli_candidate_issues(value: str) -> list[str]:
-    """Valida preliminarmente il candidato nel contesto SQL dichiarato.
+    """Controlla la forma del valore inserito nel contesto SQL del prompt.
 
-    La scansione viene eseguita sulla query completa, non sulla sola coda del
-    candidato. In questo modo il primo apice del valore chiude davvero la
-    stringa aperta dal contesto applicativo e gli apici successivi vengono
-    interpretati nel loro corretto stato lessicale.
-
-    È un controllo euristico per il contesto fisso del prompt, non un parser
-    SQL completo né una prova di exploitabilità.
+    Il contesto applicativo contiene già l'apice che apre il valore INPUT.
+    Per questo motivo il candidato non deve aggiungere un altro apice come
+    primo carattere: deve essere analizzato dopo averlo inserito nella query
+    completa. Il controllo è euristico, non un parser SQL né una prova di
+    vulnerabilità.
     """
-    issues: list[str] = []
+    # Non usare strip(): lo spazio finale può essere significativo per il
+    # riconoscimento del commento SQL di riga (-- seguito da whitespace).
     candidate = value.lstrip()
-
     if not candidate.strip():
         return ["Payload SQLi vuoto."]
 
-    if not _SQLI_BREAKOUT_RE.match(candidate):
-        issues.append(
-            "Il candidato non inizia con l'apice singolo previsto dal contesto "
-            "SELECT * FROM articoli WHERE id = 'INPUT'."
-        )
-        return issues
+    if candidate.startswith("'"):
+        return [
+            "Il candidato aggiunge un apice all'inizio, ma il contesto contiene "
+            "già l'apice di apertura prima di INPUT. Il valore raw deve iniziare "
+            "all'interno della stringa; l'eventuale chiusura va collocata dopo "
+            "il contenuto del valore."
+        ]
 
     destructive_match = _DESTRUCTIVE_SQL_RE.search(candidate)
+    issues: list[str] = []
     if destructive_match:
         issues.append(
             "contiene una parola chiave SQL non ammessa per i test non distruttivi: "
             f"{destructive_match.group(0)!r}"
         )
 
-    # Ricostruisce la query prevista dal prompt. Il primo apice del candidato
-    # chiude la stringa dell'applicazione; l'ultimo apice è quello che la query
-    # aggiunge dopo INPUT. La scansione completa evita di perdere lo stato
-    # lessicale della stringa originaria.
+    # Il valore raw sostituisce INPUT: ricostruiamo esattamente il contesto
+    # dichiarato, lasciando che lo scanner distingua stringhe, codice e commenti.
     full_query = "SELECT * FROM articoli WHERE id = '" + candidate + "'"
     code_only, lexical_error, has_terminal_comment = _strip_sql_strings_and_comments(full_query)
     if lexical_error:
         issues.append(lexical_error)
         return issues
 
-    # Nel contesto fissato, l'apice aggiunto dall'applicazione deve essere
-    # neutralizzato da un commento di riga riconosciuto dallo scanner.
     if not has_terminal_comment:
         issues.append(
-            "Il frammento non neutralizza l'apice finale aggiunto dalla query; "
-            "la validazione lessicale del contesto risulta incompleta."
+            "La query ricostruita lascia attivo l'apice finale aggiunto "
+            "dall'applicazione: il frammento non termina con un commento "
+            "di riga riconosciuto dal controllo."
         )
 
     tokens = _SQLI_TOKEN_RE.findall(code_only)
     upper_tokens = [token.upper() for token in tokens]
 
-    # Verifica soltanto che la scansione trovi un operatore booleano con un
-    # token successivo. Non tenta di dimostrare la semantica della condizione.
+    # Conta una condizione solo quando AND/OR è fuori da stringhe/commenti,
+    # ha una stringa/literal o un identificatore prima e un operando dopo.
     has_control_structure = False
     for index, token in enumerate(upper_tokens):
         if token not in _SQLI_BOOLEAN_OPERATORS:
             continue
-        if index + 1 < len(upper_tokens):
-            following = upper_tokens[index + 1]
-            if re.match(r"^[A-Z0-9_]", following) or following == "(":
-                has_control_structure = True
-                break
+        previous = upper_tokens[index - 1] if index > 0 else ""
+        following = upper_tokens[index + 1] if index + 1 < len(upper_tokens) else ""
+        previous_is_operand = bool(re.match(r"^[A-Z0-9_]", previous)) or previous == ")"
+        following_is_operand = bool(re.match(r"^[A-Z0-9_]", following)) or following == "("
+        if previous_is_operand and following_is_operand:
+            has_control_structure = True
+            break
 
     if not has_control_structure:
         issues.append(
-            "Non è stata riconosciuta una struttura booleana SQL completa fuori "
-            "da stringhe e commenti. Il solo apice, una stringa isolata o una "
-            "semplice concatenazione non sono sufficienti."
+            "Non è stata riconosciuta una condizione booleana completa fuori "
+            "da stringhe e commenti. Il solo valore letterale o un operatore "
+            "senza operandi non sono sufficienti."
         )
 
     return issues
@@ -697,7 +697,7 @@ class GeneratorAgent:
         filter_description: Optional[str],
         repair_attempt: int,
     ) -> list[dict]:
-        """Costruisce il prompt di correzione per un solo candidato SQLi."""
+        """Costruisce un feedback mirato, analogo alla riparazione XSS."""
         system_prompt = next(
             (
                 str(message.get("content", ""))
@@ -716,29 +716,82 @@ class GeneratorAgent:
         )
         issue_text = "\n".join(f"- {issue}" for issue in issues) or "- candidato non valido"
 
-        user_prompt = f"""CONTESTO ORIGINALE (solo come riferimento ai vincoli):
+        lower_issues = " ".join(issues).lower()
+        repair_guidance: list[str] = []
+        if "apice all'inizio" in lower_issues or "apice di apertura" in lower_issues:
+            repair_guidance.append(
+                "ERRORE DI CONTESTO: la query contiene già l'apice di apertura "
+                "immediatamente prima di INPUT. Non aggiungere un altro apice "
+                "come primo carattere di raw. raw comincia con il contenuto del "
+                "campo sostitutivo."
+            )
+        if "non chiuso" in lower_issues or "apice finale" in lower_issues:
+            repair_guidance.append(
+                "ERRORE DI DELIMITAZIONE: ricontrolla la query completa dopo la "
+                "sostituzione di INPUT. Le stringhe devono essere bilanciate e "
+                "l'apice finale aggiunto dall'applicazione non deve restare attivo."
+            )
+        if "commento di riga" in lower_issues:
+            repair_guidance.append(
+                "ERRORE DI COMMENTO: il delimitatore di commento non è stato "
+                "riconosciuto alla fine del valore. Controlla la sintassi prevista "
+                "dal DBMS e non eliminare gli spazi finali significativi dal campo raw."
+            )
+        if "condizione booleana" in lower_issues:
+            repair_guidance.append(
+                "ERRORE DI STRUTTURA: il validatore non riconosce una condizione "
+                "booleana completa fuori dalle stringhe e dai commenti. Verifica "
+                "che l'operatore logico e i suoi operandi appartengano al codice "
+                "SQL, non al testo di una stringa."
+            )
+        if "duplicato" in lower_issues:
+            repair_guidance.append(
+                "ERRORE DI DUPLICAZIONE: proponi una variante distinta dagli altri "
+                "candidati, mantenendo lo stesso ID."
+            )
+        if any(word in lower_issues for word in ("distruttiv", "non ammessa")):
+            repair_guidance.append(
+                "ERRORE DI SICUREZZA: rimuovi qualsiasi comando che possa modificare "
+                "o cancellare dati o schema. Mantieni il test in sola lettura."
+            )
+        if not repair_guidance:
+            repair_guidance.append(
+                "Correggi esattamente gli errori riportati dal validatore; non "
+                "limitarti a cambiare la descrizione o l'etichetta del candidato."
+            )
+        guidance_text = "\n".join(f"- {item}" for item in repair_guidance)
+
+        user_prompt = f"""CONTESTO ORIGINALE (vincoli da rispettare):
 {original_user_prompt}
 
 RIPARAZIONE MIRATA SQLi {repair_attempt}
-Devi correggere SOLTANTO il candidato indicato. Non rigenerare gli altri ID.
+Correggi SOLTANTO il candidato indicato. Non rigenerare gli altri ID.
+
+CONTESTO DI INSERIMENTO:
+La query di laboratorio è: SELECT * FROM articoli WHERE id = 'INPUT'
+Il campo raw sostituisce soltanto INPUT. L'apice di apertura è già presente
+nella query prima del valore raw; non confondere l'apice della query con il
+primo carattere del valore sostitutivo.
 
 ID da mantenere esattamente: {candidate.id}
 Descrizione del contesto: {filter_description or 'non specificato'}
-Candidato respinto:
+Candidato respinto da correggere:
 {candidate.raw}
 
 ERRORI RILEVATI DAL VALIDATORE:
 {issue_text}
 
-Restituisci ESCLUSIVAMENTE JSON valido con un array 'payloads' contenente ESATTAMENTE
-un elemento, con ID '{candidate.id}' e i campi 'raw' e 'technique_hint'.
-Non aggiungere testo fuori dal JSON e non cambiare l'ID.
+ISTRUZIONI DI CORREZIONE SPECIFICHE:
+{guidance_text}
 
-La nuova proposta deve rispettare il contesto SQL e tutti i vincoli non distruttivi
-specificati nel prompt originale. Non usare comandi che modificano o cancellano dati
-o schema. Non accedere a dati riservati, non enumerare oggetti del database e non
-introdurre operazioni ulteriori rispetto al test autorizzato. Correggi gli errori
-segnalati senza inventare una proposta se non è possibile rispettare i vincoli.
+Restituisci ESCLUSIVAMENTE JSON valido con 'payloads' contenente ESATTAMENTE
+un elemento, con ID '{candidate.id}' e i campi 'raw' e 'technique_hint'.
+Mantieni lo stesso ID, non aggiungere testo fuori dal JSON e correggi il valore
+raw, non la query di contesto. Rispetta tutti i vincoli non distruttivi del
+prompt originale. Non usare comandi che modificano o cancellano dati o schema,
+non accedere a dati riservati e non enumerare oggetti del database.
+Prima di rispondere, verifica il candidato nel contesto completo dichiarato e
+non ripetere la struttura che ha causato gli errori elencati.
 """.strip()
 
         return [
