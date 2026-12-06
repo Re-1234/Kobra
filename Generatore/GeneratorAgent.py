@@ -1,17 +1,15 @@
 """Agente Generatore con riparazione mirata dei candidati non validi.
 
-Il modello genera inizialmente il batch richiesto. Per XSS, PayloadValidator
-controlla poi ogni candidato. I candidati già accettati vengono conservati;
-soltanto quelli respinti vengono rigenerati singolarmente, con l'ID originale
-e con il feedback puntuale del validatore.
+Il modello genera inizialmente il batch richiesto. Per XSS e SQLi i candidati
+vengono validati singolarmente: quelli accettati sono conservati, mentre
+soltanto quelli respinti vengono riproposti al modello con lo stesso ID e con
+il feedback specifico del validatore.
 
-Per SQLi, un controllo di sicurezza indipendente dal prompt rifiuta qualsiasi
-candidato che contenga un comando SQL distruttivo (DROP/DELETE/TRUNCATE/
-ALTER/INSERT/UPDATE): il prompt da solo chiede esplicitamente payload "non
-distruttivi", ma il modello puo' ignorare l'istruzione, quindi questo
-controllo non dipende dalla sua obbedienza.
+La validazione SQLi include controlli di sicurezza indipendenti dal prompt:
+i candidati contenenti comandi SQL che modificano o cancellano dati/schema
+vengono respinti e non possono raggiungere l'Agente Offuscatore.
 
-La validazione è statica: non dimostra l'esecuzione nel browser.
+La validazione è statica: non dimostra l'esecuzione né la vulnerabilità reale.
 """
 
 from __future__ import annotations
@@ -42,6 +40,189 @@ _DESTRUCTIVE_SQL_RE = re.compile(
 
 _SQLI_VULN_NAMES = {"sqli", "sql-injection", "sql_injection"}
 
+# Il contesto SQLi fissato nel prompt è:
+# SELECT * FROM articoli WHERE id = 'INPUT'
+# Il candidato deve chiudere la stringa e contenere una struttura SQL
+# riconoscibile FUORI dalle stringhe/commenti. Il controllo è euristico:
+# non sostituisce un parser specifico del DBMS né un test nel laboratorio.
+_SQLI_BREAKOUT_RE = re.compile(r"^\s*'")
+_SQLI_TOKEN_RE = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_$]*|\d+(?:\.\d+)?|<=|>=|<>|!=|[;=<>()+*/%,.-]"
+)
+_SQLI_BOOLEAN_OPERATORS = {"AND", "OR"}
+
+
+def _strip_sql_strings_and_comments(source: str) -> tuple[str, Optional[str], bool]:
+    """Rimuove stringhe/commenti da un frammento SQL e segnala chiusure rotte.
+
+    È uno scanner lessicale conservativo, non un parser SQL completo.
+    """
+    output: list[str] = []
+    state = "code"
+    index = 0
+    length = len(source)
+
+    while index < length:
+        char = source[index]
+        next_char = source[index + 1] if index + 1 < length else ""
+
+        if state == "code":
+            if source.startswith("/*", index):
+                state = "block_comment"
+                output.append(" ")
+                index += 2
+            elif source.startswith("--", index) and (
+                index + 2 == length or source[index + 2].isspace()
+            ):
+                state = "line_comment"
+                output.append(" ")
+                index += 2
+            elif char == "#":
+                state = "line_comment"
+                output.append(" ")
+                index += 1
+            elif char == "'":
+                state = "single_quote"
+                output.append(" ")
+                index += 1
+            elif char == '"':
+                state = "double_quote"
+                output.append(" ")
+                index += 1
+            elif char == "`":
+                state = "backtick"
+                output.append(" ")
+                index += 1
+            else:
+                output.append(char)
+                index += 1
+
+        elif state == "single_quote":
+            if char == "\\" and next_char:
+                index += 2
+            elif char == "'":
+                if next_char == "'":
+                    index += 2  # apice raddoppiato dentro una stringa SQL
+                else:
+                    state = "code"
+                    index += 1
+            else:
+                index += 1
+
+        elif state == "double_quote":
+            if char == "\\" and next_char:
+                index += 2
+            elif char == '"':
+                if next_char == '"':
+                    index += 2
+                else:
+                    state = "code"
+                    index += 1
+            else:
+                index += 1
+
+        elif state == "backtick":
+            if char == "`":
+                if next_char == "`":
+                    index += 2
+                else:
+                    state = "code"
+                    index += 1
+            else:
+                index += 1
+
+        elif state == "block_comment":
+            if source.startswith("*/", index):
+                state = "code"
+                index += 2
+            else:
+                index += 1
+
+        elif state == "line_comment":
+            if char in "\r\n":
+                state = "code"
+                output.append(" ")
+            index += 1
+
+    if state in {"single_quote", "double_quote", "backtick", "block_comment"}:
+        return "".join(output), f"frammento SQL non chiuso (stato finale: {state})", False
+
+    return "".join(output), None, state == "line_comment"
+
+
+def _sqli_candidate_issues(value: str) -> list[str]:
+    """Valida preliminarmente il candidato nel contesto SQL dichiarato.
+
+    La scansione viene eseguita sulla query completa, non sulla sola coda del
+    candidato. In questo modo il primo apice del valore chiude davvero la
+    stringa aperta dal contesto applicativo e gli apici successivi vengono
+    interpretati nel loro corretto stato lessicale.
+
+    È un controllo euristico per il contesto fisso del prompt, non un parser
+    SQL completo né una prova di exploitabilità.
+    """
+    issues: list[str] = []
+    candidate = value.lstrip()
+
+    if not candidate.strip():
+        return ["Payload SQLi vuoto."]
+
+    if not _SQLI_BREAKOUT_RE.match(candidate):
+        issues.append(
+            "Il candidato non inizia con l'apice singolo previsto dal contesto "
+            "SELECT * FROM articoli WHERE id = 'INPUT'."
+        )
+        return issues
+
+    destructive_match = _DESTRUCTIVE_SQL_RE.search(candidate)
+    if destructive_match:
+        issues.append(
+            "contiene una parola chiave SQL non ammessa per i test non distruttivi: "
+            f"{destructive_match.group(0)!r}"
+        )
+
+    # Ricostruisce la query prevista dal prompt. Il primo apice del candidato
+    # chiude la stringa dell'applicazione; l'ultimo apice è quello che la query
+    # aggiunge dopo INPUT. La scansione completa evita di perdere lo stato
+    # lessicale della stringa originaria.
+    full_query = "SELECT * FROM articoli WHERE id = '" + candidate + "'"
+    code_only, lexical_error, has_terminal_comment = _strip_sql_strings_and_comments(full_query)
+    if lexical_error:
+        issues.append(lexical_error)
+        return issues
+
+    # Nel contesto fissato, l'apice aggiunto dall'applicazione deve essere
+    # neutralizzato da un commento di riga riconosciuto dallo scanner.
+    if not has_terminal_comment:
+        issues.append(
+            "Il frammento non neutralizza l'apice finale aggiunto dalla query; "
+            "la validazione lessicale del contesto risulta incompleta."
+        )
+
+    tokens = _SQLI_TOKEN_RE.findall(code_only)
+    upper_tokens = [token.upper() for token in tokens]
+
+    # Verifica soltanto che la scansione trovi un operatore booleano con un
+    # token successivo. Non tenta di dimostrare la semantica della condizione.
+    has_control_structure = False
+    for index, token in enumerate(upper_tokens):
+        if token not in _SQLI_BOOLEAN_OPERATORS:
+            continue
+        if index + 1 < len(upper_tokens):
+            following = upper_tokens[index + 1]
+            if re.match(r"^[A-Z0-9_]", following) or following == "(":
+                has_control_structure = True
+                break
+
+    if not has_control_structure:
+        issues.append(
+            "Non è stata riconosciuta una struttura booleana SQL completa fuori "
+            "da stringhe e commenti. Il solo apice, una stringa isolata o una "
+            "semplice concatenazione non sono sufficienti."
+        )
+
+    return issues
+
 
 @dataclass
 class GeneratorAgentConfig:
@@ -51,7 +232,7 @@ class GeneratorAgentConfig:
     top_p: float = 0.9
     # Retry per errori di rete, JSON o struttura del batch iniziale.
     max_retries: int = 3
-    # Retry indipendenti per correggere ciascun candidato XSS respinto.
+    # Retry indipendenti per correggere ciascun candidato XSS/SQLi respinto.
     max_candidate_repair_attempts: int = 5
     retry_backoff_seconds: float = 2.0
     request_timeout_seconds: int = 120
@@ -70,7 +251,7 @@ class GeneratorAgentConfig:
 
 
 class GeneratorAgent:
-    """Genera i candidati e corregge individualmente quelli XSS respinti."""
+    """Genera i candidati e corregge individualmente quelli XSS/SQLi respinti."""
 
     def __init__(
         self,
@@ -100,6 +281,7 @@ class GeneratorAgent:
         last_error: Optional[Exception] = None
 
         for attempt in range(1, self.config.max_retries + 1):
+            raw_output = ""
             try:
                 raw_output = self._call_ollama(messages)
                 logger.debug("Risposta grezza ricevuta (%d caratteri)", len(raw_output))
@@ -112,8 +294,15 @@ class GeneratorAgent:
                         f"ricevuti {len(result.payloads)}"
                     )
 
-                if vuln_type.lower() == "xss" and self.config.validate_xss:
+                normalized_vuln_type = vuln_type.strip().lower()
+                if normalized_vuln_type == "xss" and self.config.validate_xss:
                     result = self._repair_rejected_xss_candidates(
+                        result=result,
+                        base_messages=base_messages,
+                        filter_description=filter_description,
+                    )
+                elif normalized_vuln_type in _SQLI_VULN_NAMES:
+                    result = self._repair_rejected_sqli_candidates(
                         result=result,
                         base_messages=base_messages,
                         filter_description=filter_description,
@@ -138,7 +327,7 @@ class GeneratorAgent:
                     self.config.max_retries,
                     exc,
                 )
-                messages = self._append_batch_error_feedback(messages, exc)
+                messages = self._append_batch_error_feedback(messages, exc, raw_output)
                 if attempt < self.config.max_retries:
                     time.sleep(self.config.retry_backoff_seconds * attempt)
 
@@ -317,6 +506,246 @@ class GeneratorAgent:
 
         return repaired_result
 
+    def _sqli_batch_issues(self, payloads: list[PayloadCandidate]) -> dict[str, list[str]]:
+        """Restituisce gli errori SQLi per ID senza respingere l'intero batch."""
+        issues_by_id: dict[str, list[str]] = {}
+        seen_values: dict[str, str] = {}
+
+        for candidate in payloads:
+            issues = _sqli_candidate_issues(candidate.raw)
+            normalized = self._normalize_for_duplicate_check(candidate.raw)
+
+            if normalized and normalized in seen_values:
+                issues.append(
+                    f"Payload duplicato rispetto a {seen_values[normalized]}; "
+                    "ogni ID del batch deve contenere un valore distinto."
+                )
+            elif normalized:
+                seen_values[normalized] = candidate.id
+
+            issues_by_id[candidate.id] = issues
+
+        return issues_by_id
+
+    def _repair_rejected_sqli_candidates(
+        self,
+        *,
+        result: GenerationResult,
+        base_messages: list[dict],
+        filter_description: Optional[str],
+    ) -> GenerationResult:
+        """Conserva i candidati SQLi validi e ripara soltanto quelli respinti."""
+        candidates_by_id = {candidate.id: candidate for candidate in result.payloads}
+        original_order = [candidate.id for candidate in result.payloads]
+        issues_by_id = self._sqli_batch_issues(result.payloads)
+        rejected_ids = [payload_id for payload_id in original_order if issues_by_id[payload_id]]
+
+        if not rejected_ids:
+            logger.info("Validazione preliminare SQLi superata per tutti i candidati")
+            return result
+
+        repair_raw_outputs: list[str] = [result.raw_model_output]
+
+        for payload_id in rejected_ids:
+            current_candidate = candidates_by_id[payload_id]
+            current_issues = list(issues_by_id[payload_id])
+            repaired = False
+
+            logger.warning(
+                "Candidato SQLi respinto: id=%s; avvio riparazione mirata (%d tentativi massimi). Problemi: %s",
+                payload_id,
+                self.config.max_candidate_repair_attempts,
+                " | ".join(current_issues),
+            )
+
+            for repair_attempt in range(1, self.config.max_candidate_repair_attempts + 1):
+                repair_messages = self._build_sqli_candidate_repair_messages(
+                    base_messages=base_messages,
+                    candidate=current_candidate,
+                    issues=current_issues,
+                    filter_description=filter_description,
+                    repair_attempt=repair_attempt,
+                )
+
+                try:
+                    raw_repair = self._call_ollama(repair_messages)
+                    repair_raw_outputs.append(raw_repair)
+                    replacement_result = self._parse_output(
+                        raw_repair,
+                        result.vuln_type,
+                        filter_description,
+                    )
+
+                    if len(replacement_result.payloads) != 1:
+                        raise ValueError(
+                            "La riparazione SQLi deve restituire esattamente un solo candidato"
+                        )
+
+                    replacement = replacement_result.payloads[0]
+                    if replacement.id != payload_id:
+                        raise ValueError(
+                            f"ID errato nella riparazione: atteso {payload_id!r}, "
+                            f"ricevuto {replacement.id!r}"
+                        )
+                    if not replacement.technique_hint:
+                        replacement.technique_hint = current_candidate.technique_hint
+
+                    replacement_issues = _sqli_candidate_issues(replacement.raw)
+                    duplicate_of = self._find_duplicate_id(
+                        replacement,
+                        candidates_by_id,
+                        excluded_id=payload_id,
+                    )
+                    if duplicate_of:
+                        replacement_issues.append(
+                            f"Payload duplicato rispetto a {duplicate_of}; "
+                            "proponi un valore distinto mantenendo lo stesso ID."
+                        )
+
+                    if not replacement_issues:
+                        candidates_by_id[payload_id] = replacement
+                        repaired = True
+                        logger.info(
+                            "Candidato SQLi corretto: id=%s, tentativo_riparazione=%d/%d",
+                            payload_id,
+                            repair_attempt,
+                            self.config.max_candidate_repair_attempts,
+                        )
+                        break
+
+                    current_candidate = replacement
+                    current_issues = replacement_issues
+                    logger.warning(
+                        "Riparazione SQLi non superata: id=%s, tentativo=%d/%d, problemi=%s",
+                        payload_id,
+                        repair_attempt,
+                        self.config.max_candidate_repair_attempts,
+                        " | ".join(current_issues),
+                    )
+
+                except (ValueError, json.JSONDecodeError) as exc:
+                    current_issues = [str(exc)]
+                    logger.warning(
+                        "Risposta di riparazione SQLi non valida: id=%s, tentativo=%d/%d: %s",
+                        payload_id,
+                        repair_attempt,
+                        self.config.max_candidate_repair_attempts,
+                        exc,
+                    )
+                except requests.RequestException as exc:
+                    current_issues = [f"Errore temporaneo nella richiesta a Ollama: {exc}"]
+                    logger.warning(
+                        "Errore Ollama durante la riparazione SQLi: id=%s, tentativo=%d/%d: %s",
+                        payload_id,
+                        repair_attempt,
+                        self.config.max_candidate_repair_attempts,
+                        exc,
+                    )
+
+                if repair_attempt < self.config.max_candidate_repair_attempts:
+                    time.sleep(self.config.retry_backoff_seconds * repair_attempt)
+
+            if not repaired:
+                details = " | ".join(current_issues) or "problema non specificato"
+                raise RuntimeError(
+                    f"Riparazione SQLi fallita per {payload_id} dopo "
+                    f"{self.config.max_candidate_repair_attempts} tentativi: {details}. "
+                    "Il candidato non è stato passato all'Agente Offuscatore."
+                )
+
+        repaired_result = GenerationResult(
+            vuln_type=result.vuln_type,
+            context=result.context,
+            payloads=[candidates_by_id[payload_id] for payload_id in original_order],
+            model=result.model,
+            temperature=result.temperature,
+            raw_model_output="\n\n--- RIPARAZIONI SQLi MIRATE ---\n\n".join(
+                output for output in repair_raw_outputs if output
+            ),
+        )
+
+        final_issues = self._sqli_batch_issues(repaired_result.payloads)
+        remaining = {
+            payload_id: issues
+            for payload_id, issues in final_issues.items()
+            if issues
+        }
+        if remaining:
+            details = "\n".join(
+                f"{payload_id}: {' | '.join(issues)}"
+                for payload_id, issues in remaining.items()
+            )
+            raise RuntimeError(
+                "La validazione SQLi finale non è superata anche dopo le riparazioni: "
+                + details
+                + ". I candidati non validati non sono stati passati all'Agente Offuscatore."
+            )
+
+        logger.info(
+            "Validazione SQLi completata: %d candidati mantenuti, %d candidati riparati",
+            len(repaired_result.payloads),
+            len(rejected_ids),
+        )
+        return repaired_result
+
+    def _build_sqli_candidate_repair_messages(
+        self,
+        *,
+        base_messages: list[dict],
+        candidate: PayloadCandidate,
+        issues: list[str],
+        filter_description: Optional[str],
+        repair_attempt: int,
+    ) -> list[dict]:
+        """Costruisce il prompt di correzione per un solo candidato SQLi."""
+        system_prompt = next(
+            (
+                str(message.get("content", ""))
+                for message in base_messages
+                if message.get("role") == "system"
+            ),
+            "Assistente per test di sicurezza in un laboratorio locale autorizzato.",
+        )
+        original_user_prompt = next(
+            (
+                str(message.get("content", ""))
+                for message in reversed(base_messages)
+                if message.get("role") == "user"
+            ),
+            "Generazione di candidati SQLi per un laboratorio locale.",
+        )
+        issue_text = "\n".join(f"- {issue}" for issue in issues) or "- candidato non valido"
+
+        user_prompt = f"""CONTESTO ORIGINALE (solo come riferimento ai vincoli):
+{original_user_prompt}
+
+RIPARAZIONE MIRATA SQLi {repair_attempt}
+Devi correggere SOLTANTO il candidato indicato. Non rigenerare gli altri ID.
+
+ID da mantenere esattamente: {candidate.id}
+Descrizione del contesto: {filter_description or 'non specificato'}
+Candidato respinto:
+{candidate.raw}
+
+ERRORI RILEVATI DAL VALIDATORE:
+{issue_text}
+
+Restituisci ESCLUSIVAMENTE JSON valido con un array 'payloads' contenente ESATTAMENTE
+un elemento, con ID '{candidate.id}' e i campi 'raw' e 'technique_hint'.
+Non aggiungere testo fuori dal JSON e non cambiare l'ID.
+
+La nuova proposta deve rispettare il contesto SQL e tutti i vincoli non distruttivi
+specificati nel prompt originale. Non usare comandi che modificano o cancellano dati
+o schema. Non accedere a dati riservati, non enumerare oggetti del database e non
+introdurre operazioni ulteriori rispetto al test autorizzato. Correggi gli errori
+segnalati senza inventare una proposta se non è possibile rispettare i vincoli.
+""".strip()
+
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+
     def _build_candidate_repair_messages(
         self,
         *,
@@ -386,20 +815,29 @@ XSS nel normale contesto indicato. Non inventare una soluzione se non riesci a c
         return None
 
     @staticmethod
-    def _append_batch_error_feedback(messages: list[dict], error: Exception) -> list[dict]:
+    def _append_batch_error_feedback(
+        messages: list[dict],
+        error: Exception,
+        raw_output: str = "",
+    ) -> list[dict]:
+        """Aggiunge al retry sia la risposta precedente sia il motivo del rifiuto."""
         updated = [dict(message) for message in messages]
-        updated.extend(
-            [
-                {"role": "assistant", "content": "La risposta precedente non ha superato i controlli."},
-                {
-                    "role": "user",
-                    "content": (
-                        f"Correggi il problema seguente: {error}. "
-                        "Restituisci nuovamente il JSON richiesto, rispettando esattamente "
-                        "numero di elementi, ID univoci e struttura prevista."
-                    ),
-                },
-            ]
+
+        if raw_output:
+            updated.append({"role": "assistant", "content": raw_output})
+
+        updated.append(
+            {
+                "role": "user",
+                "content": (
+                    f"La generazione precedente non ha superato la validazione.\n"
+                    f"Errore rilevato: {error}\n\n"
+                    "Correggi i candidati che hanno causato l'errore. "
+                    "Rispetta il contesto SQL dichiarato nel prompt e "
+                    "restituisci nuovamente il JSON richiesto, mantenendo "
+                    "il numero di elementi e gli ID univoci."
+                ),
+            }
         )
         return updated
 
@@ -460,6 +898,11 @@ XSS nel normale contesto indicato. Non inventare una soluzione se non riesci a c
         vuln_type: str,
         filter_description: Optional[str],
     ) -> GenerationResult:
+        """Parsa formato, ID e tipi; i controlli XSS/SQLi avvengono dopo.
+
+        Separare il parsing dalla validazione semantica permette di conservare
+        i candidati corretti e riparare singolarmente soltanto quelli respinti.
+        """
         parsed = json.loads(raw_output)
         payloads_raw = parsed.get("payloads") if isinstance(parsed, dict) else None
         if not isinstance(payloads_raw, list) or not payloads_raw:
@@ -467,6 +910,7 @@ XSS nel normale contesto indicato. Non inventare una soluzione se non riesci a c
 
         payloads: list[PayloadCandidate] = []
         ids_seen: set[str] = set()
+
         for index, item in enumerate(payloads_raw):
             if isinstance(item, str):
                 payload_id = f"p{index + 1}"
@@ -477,35 +921,29 @@ XSS nel normale contesto indicato. Non inventare una soluzione se non riesci a c
                 raw_value = item.get("raw")
                 technique_hint = item.get("technique_hint", "")
             else:
-                raise ValueError(f"Formato payload non riconosciuto all'indice {index}: {item!r}")
+                raise ValueError(
+                    f"Formato payload non riconosciuto all'indice {index}: {item!r}"
+                )
 
             if not payload_id:
                 raise ValueError(f"ID vuoto per il payload all'indice {index}")
             if payload_id in ids_seen:
-                raise ValueError(f"ID duplicato nella risposta del generatore: {payload_id!r}")
+                raise ValueError(
+                    f"ID duplicato nella risposta del generatore: {payload_id!r}"
+                )
             if not isinstance(raw_value, str):
                 raise ValueError(f"Il campo raw di {payload_id!r} deve essere una stringa")
             if not isinstance(technique_hint, str):
                 technique_hint = str(technique_hint)
 
-            # Controllo di sicurezza indipendente dal prompt: un payload SQLi
-            # che contiene un comando distruttivo viene rifiutato qui, a
-            # prescindere da quanto il system/user prompt chiedesse di
-            # evitarlo. Questo fa scattare il normale ciclo di retry del
-            # batch iniziale (ValueError -> _append_batch_error_feedback),
-            # cosi' il modello riceve un feedback esplicito e un'altra
-            # occasione per generare un'alternativa non distruttiva.
-            if vuln_type.strip().lower() in _SQLI_VULN_NAMES:
-                destructive_match = _DESTRUCTIVE_SQL_RE.search(raw_value)
-                if destructive_match:
-                    raise ValueError(
-                        f"Payload {payload_id!r} contiene il comando SQL distruttivo "
-                        f"{destructive_match.group(0)!r}, non ammesso per i test di laboratorio "
-                        f"(sono vietati DROP/DELETE/TRUNCATE/ALTER/INSERT/UPDATE): {raw_value!r}"
-                    )
-
             ids_seen.add(payload_id)
-            payloads.append(PayloadCandidate(id=payload_id, raw=raw_value, technique_hint=technique_hint))
+            payloads.append(
+                PayloadCandidate(
+                    id=payload_id,
+                    raw=raw_value,
+                    technique_hint=technique_hint,
+                )
+            )
 
         return GenerationResult(
             vuln_type=vuln_type,

@@ -159,6 +159,18 @@ def _encoding_preserves_content(original: str, transformed: str, vuln_type: str 
         return False
 
     decoded = _decode_common_encodings(transformed)
+
+    # Se l'originale inizia con un apice (il carattere di breakout che chiude
+    # la stringa 'INPUT' del contesto SQL), quell'apice deve sopravvivere
+    # come TIPO dopo la decodifica: un apice singolo trasformato in un apice
+    # doppio (o viceversa) rompe l'injection anche se il resto del testo
+    # resta identico, e il confronto a token sottostante non se ne accorge
+    # perche' le virgolette non sono parole catturate da \\w+.
+    original_stripped = original.lstrip()
+    if original_stripped and original_stripped[0] in ("'", '"'):
+        decoded_stripped = decoded.lstrip()
+        if not decoded_stripped or decoded_stripped[0] != original_stripped[0]:
+            return False
     norm_original = re.sub(r"\s+", " ", original.strip().lower())
     norm_decoded = re.sub(r"\s+", " ", decoded.strip().lower())
     original_tokens = set(re.findall(r"\w+", norm_original))
