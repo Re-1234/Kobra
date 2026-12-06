@@ -5,6 +5,12 @@ controlla poi ogni candidato. I candidati già accettati vengono conservati;
 soltanto quelli respinti vengono rigenerati singolarmente, con l'ID originale
 e con il feedback puntuale del validatore.
 
+Per SQLi, un controllo di sicurezza indipendente dal prompt rifiuta qualsiasi
+candidato che contenga un comando SQL distruttivo (DROP/DELETE/TRUNCATE/
+ALTER/INSERT/UPDATE): il prompt da solo chiede esplicitamente payload "non
+distruttivi", ma il modello puo' ignorare l'istruzione, quindi questo
+controllo non dipende dalla sua obbedienza.
+
 La validazione è statica: non dimostra l'esecuzione nel browser.
 """
 
@@ -25,6 +31,16 @@ from Models import PayloadCandidate, GenerationResult
 from Generatore.payload_validator import PayloadValidator, XSS_GENERATION_RULES
 
 logger = logging.getLogger(__name__)
+
+# Parole chiave SQL che modificano o cancellano dati/schema: non ammesse nei
+# payload generati per questo progetto, indipendentemente da cosa chiede il
+# prompt o da cosa il modello decide di generare. Il confine \b evita falsi
+# positivi su parole che le contengono come sottostringa (es. "updated_at").
+_DESTRUCTIVE_SQL_RE = re.compile(
+    r"\b(drop|delete|truncate|alter|insert|update)\b", re.IGNORECASE
+)
+
+_SQLI_VULN_NAMES = {"sqli", "sql-injection", "sql_injection"}
 
 
 @dataclass
@@ -471,6 +487,22 @@ XSS nel normale contesto indicato. Non inventare una soluzione se non riesci a c
                 raise ValueError(f"Il campo raw di {payload_id!r} deve essere una stringa")
             if not isinstance(technique_hint, str):
                 technique_hint = str(technique_hint)
+
+            # Controllo di sicurezza indipendente dal prompt: un payload SQLi
+            # che contiene un comando distruttivo viene rifiutato qui, a
+            # prescindere da quanto il system/user prompt chiedesse di
+            # evitarlo. Questo fa scattare il normale ciclo di retry del
+            # batch iniziale (ValueError -> _append_batch_error_feedback),
+            # cosi' il modello riceve un feedback esplicito e un'altra
+            # occasione per generare un'alternativa non distruttiva.
+            if vuln_type.strip().lower() in _SQLI_VULN_NAMES:
+                destructive_match = _DESTRUCTIVE_SQL_RE.search(raw_value)
+                if destructive_match:
+                    raise ValueError(
+                        f"Payload {payload_id!r} contiene il comando SQL distruttivo "
+                        f"{destructive_match.group(0)!r}, non ammesso per i test di laboratorio "
+                        f"(sono vietati DROP/DELETE/TRUNCATE/ALTER/INSERT/UPDATE): {raw_value!r}"
+                    )
 
             ids_seen.add(payload_id)
             payloads.append(PayloadCandidate(id=payload_id, raw=raw_value, technique_hint=technique_hint))
