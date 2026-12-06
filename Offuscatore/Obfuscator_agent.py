@@ -70,12 +70,116 @@ _ENCODING_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SQL_KEYWORDS = (
+    "select", "union", "where", "and", "or", "from", "insert", "update",
+    "delete", "drop", "null", "order", "by", "group", "having", "limit",
+)
+_SQL_KEYWORD_RE = re.compile(
+    r"\b(" + "|".join(_SQL_KEYWORDS) + r")\b", re.IGNORECASE
+)
+
+
+def _sql_keyword_case_changed(original: str, transformed: str) -> bool:
+    """Rileva case-mixing sulle parole chiave SQL (non HTML).
+
+    Confronta posizione per posizione lo spelling delle keyword trovate
+    nell'originale con quelle trovate nel trasformato: se il numero di
+    occorrenze combacia e almeno una coppia ha stesso testo normalizzato
+    ma spelling diverso, il case-mixing è considerato rilevato.
+    """
+    old_spelling = [m.group(0) for m in _SQL_KEYWORD_RE.finditer(original)]
+    new_spelling = [m.group(0) for m in _SQL_KEYWORD_RE.finditer(transformed)]
+    if len(old_spelling) != len(new_spelling) or not old_spelling:
+        return False
+    return any(
+        old != new and old.lower() == new.lower()
+        for old, new in zip(old_spelling, new_spelling)
+    )
+
+
+def _has_malformed_escape_sequences(transformed: str) -> bool:
+    """Rileva sequenze di escape 'simili' ma sintatticamente rotte, come
+    '\\u' non seguito da 4 cifre esadecimali o '&' non seguito da un'entità
+    valida: sintomo di un encoding applicato male dal modello (es. il
+    modello scrive "\\uvalore" invece di un vero escape Unicode).
+    """
+    # Backslash-u seguito da qualcosa che non sono 4 cifre hex.
+    if re.search(r"\\u(?![0-9a-f]{4})", transformed, re.IGNORECASE):
+        return True
+    # '&' seguito da testo che non forma un'entità HTML valida.
+    if re.search(r"&(?!#?\w+;)\S*", transformed):
+        return True
+    return False
+
+
+def _decode_backslash_u(value: str) -> str:
+    """Decodifica sequenze \\uXXXX in stile Python/JS.
+
+    html.unescape() decodifica solo entita' HTML (&lt;, &#60;, ...) e
+    urllib.unquote() decodifica solo percent-encoding (%XX): nessuno dei
+    due gestisce la sintassi di escape Unicode \\uXXXX che il modello a
+    volte usa come "encoding". Senza questa funzione, _decode_common_encodings
+    lasciava la sequenza \\uXXXX cosi' com'e' nel testo "decodificato", e il
+    confronto a token in _encoding_preserves_content continuava a trovare
+    una sovrapposizione sufficiente con l'originale anche quando il
+    contenuto reale (es. un numero o una parola chiave SQL) era stato
+    sostituito da un carattere a caso.
+    """
+    def _replace(match: re.Match[str]) -> str:
+        try:
+            return chr(int(match.group(1), 16))
+        except ValueError:
+            return match.group(0)
+
+    return re.sub(r"\\u([0-9a-fA-F]{4})", _replace, value)
+
+
+def _encoding_preserves_content(original: str, transformed: str, vuln_type: str = "xss") -> bool:
+    """Verifica che l'encoding sia sintatticamente valido E che il contenuto
+    decodificato somigli ancora all'originale (non sia testo rotto o inventato).
+
+    Tre controlli distinti, tutti necessari:
+    1) le sequenze di escape presenti devono essere sintatticamente corrette
+       (non basta "sembrare" un escape: \\uvalore non è un escape Unicode valido);
+    2) \\uXXXX ha significato solo in un contesto JavaScript/HTML (e' li' che
+       un motore lo interpreta come carattere); in SQL o in una shell questa
+       sintassi non esiste, quindi se vuln_type non e' xss viene rifiutata a
+       prescindere da quanto il resto del testo somigli all'originale - senza
+       questo controllo un token critico (es. un letterale esadecimale 0x7e)
+       puo' essere sostituito con \\uXXXX (sintatticamente senza senso in SQL)
+       e passare comunque perche' il resto della frase rimane invariato;
+    3) il contenuto, una volta decodificato, deve condividere la gran parte
+       dei token (parole/numeri) con l'originale, altrimenti il modello ha
+       prodotto testo scorrelato invece di codificare il payload reale.
+    """
+    if _has_malformed_escape_sequences(transformed):
+        return False
+
+    if vuln_type.lower() != "xss" and re.search(r"\\u[0-9a-fA-F]{4}", transformed):
+        return False
+
+    decoded = _decode_common_encodings(transformed)
+    norm_original = re.sub(r"\s+", " ", original.strip().lower())
+    norm_decoded = re.sub(r"\s+", " ", decoded.strip().lower())
+    original_tokens = set(re.findall(r"\w+", norm_original))
+    decoded_tokens = set(re.findall(r"\w+", norm_decoded))
+    if not original_tokens:
+        return True
+    overlap = len(original_tokens & decoded_tokens) / len(original_tokens)
+    return overlap >= 0.6
+
 
 def _decode_common_encodings(value: str) -> str:
-    """Decodifica pochi livelli per l'analisi; non modifica il payload esportato."""
+    """Decodifica pochi livelli per l'analisi; non modifica il payload esportato.
+
+    Include ora anche la decodifica di \\uXXXX (vedi _decode_backslash_u),
+    oltre a HTML entity encoding e percent-encoding: senza di essa un
+    payload come "\\u0021" veniva confrontato ancora come testo letterale
+    "\\u0021" invece che come "!", falsando il controllo di coerenza.
+    """
     current = value
     for _ in range(2):
-        decoded = unquote(html.unescape(current))
+        decoded = unquote(html.unescape(_decode_backslash_u(current)))
         if decoded == current:
             break
         current = decoded
@@ -266,50 +370,59 @@ def _case_changed_js_identifier(original: str, transformed: str) -> Optional[tup
     return None
 
 
-def _detect_techniques(original: str, transformed: str) -> list[str]:
-    """Rileva indicatori conservativi; case-mixing vale per nomi tag/attributi.
+def _detect_techniques(original: str, transformed: str, vuln_type: str = "xss") -> list[str]:
+    """Rileva indicatori conservativi; case-mixing vale per nomi tag/attributi
+    (XSS) oppure per parole chiave SQL (SQLi e altre vulnerabilità non-HTML).
+    Il rilevamento resta euristico.
 
     La funzione non usa la label fornita dall'LLM: le tecniche riportate sono
-    calcolate localmente. Il rilevamento resta euristico.
+    calcolate localmente.
     """
     detected: set[str] = set()
     old_decoded = _decode_common_encodings(original)
     new_decoded = _decode_common_encodings(transformed)
 
+    # Encoding: non basta che ci siano più sequenze codificate, il contenuto
+    # decodificato deve ancora corrispondere (con tolleranza) all'originale,
+    # altrimenti un payload "incoerente ma codificato" verrebbe accettato.
     if len(_ENCODING_RE.findall(transformed)) > len(_ENCODING_RE.findall(original)):
-        detected.add("encoding")
+        if _encoding_preserves_content(original, transformed, vuln_type):
+            detected.add("encoding")
 
-    old_js = "\n".join(_extract_js_fragments(original))
-    new_js = "\n".join(_extract_js_fragments(transformed))
-    if new_js.count("`") > old_js.count("`"):
-        detected.add("template-literal")
-    if new_js.count("+") > old_js.count("+"):
-        detected.add("concatenation")
+    is_xss = vuln_type.lower() == "xss"
 
-    try:
-        old_tags = _scan_html(old_decoded)
-        new_tags = _scan_html(new_decoded)
-    except ValueError:
-        old_tags, new_tags = [], []
+    if is_xss:
+        old_js = "\n".join(_extract_js_fragments(original))
+        new_js = "\n".join(_extract_js_fragments(transformed))
+        if new_js.count("`") > old_js.count("`"):
+            detected.add("template-literal")
+        if new_js.count("+") > old_js.count("+"):
+            detected.add("concatenation")
 
-    # Case-mixing: soltanto nei nomi di tag e attributi, non nei valori.
-    for old_tag, new_tag in zip(old_tags, new_tags):
-        if old_tag.name == new_tag.name:
-            # I nomi sono già normalizzati dal parser; confronto raw spelling
-            # tramite la stringa originale viene effettuato nella funzione dedicata.
-            pass
-    if _has_html_identifier_case_change(old_decoded, new_decoded):
-        detected.add("case-mixing")
+        try:
+            old_tags = _scan_html(old_decoded)
+            new_tags = _scan_html(new_decoded)
+        except ValueError:
+            old_tags, new_tags = [], []
 
-    old_names = [tag.name for tag in old_tags if not tag.closing]
-    new_names = [tag.name for tag in new_tags if not tag.closing]
-    old_has_script = "script" in old_names
-    new_has_non_script_event_tag = any(
-        not tag.closing and tag.name != "script" and any(attr.name.startswith("on") for attr in tag.attributes)
-        for tag in new_tags
-    )
-    if old_has_script and "script" not in new_names and new_has_non_script_event_tag:
-        detected.add("attribute-usage")
+        if _has_html_identifier_case_change(old_decoded, new_decoded):
+            detected.add("case-mixing")
+
+        old_names = [tag.name for tag in old_tags if not tag.closing]
+        new_names = [tag.name for tag in new_tags if not tag.closing]
+        old_has_script = "script" in old_names
+        new_has_non_script_event_tag = any(
+            not tag.closing and tag.name != "script" and any(attr.name.startswith("on") for attr in tag.attributes)
+            for tag in new_tags
+        )
+        if old_has_script and "script" not in new_names and new_has_non_script_event_tag:
+            detected.add("attribute-usage")
+    else:
+        # Per SQLi (e in generale per vulnerabilità non-HTML): niente parsing
+        # HTML, niente template-literal/concatenation JS. Solo case-mixing
+        # sulle keyword SQL ha senso qui.
+        if _sql_keyword_case_changed(original, transformed):
+            detected.add("case-mixing")
 
     return [name for name in TECHNIQUES if name in detected]
 
@@ -382,12 +495,17 @@ def _technique_feedback(
     """Restituisce un messaggio diagnostico mirato per la tecnica richiesta."""
     guidance = {
         "case-mixing": (
-            "La trasformazione richiesta deve essere riconoscibile nei nomi di tag o attributi HTML. "
+            "La trasformazione richiesta deve essere riconoscibile nei nomi di tag o attributi HTML "
+            "(per XSS) oppure nelle parole chiave SQL come SELECT/UNION/WHERE (per SQLi). "
             "Non modificare valori come href/src, numeri o identificatori JavaScript: JavaScript è case-sensitive."
         ),
         "encoding": (
-            "Il validatore non ha rilevato una codifica aggiunta rispetto all'input. "
-            "Mantieni il frammento completo e applica una codifica coerente, senza troncare o corrompere il markup."
+            "Il validatore non ha rilevato una codifica aggiunta rispetto all'input, oppure la codifica "
+            "presenta sequenze di escape sintatticamente non valide (es. '\\u' non seguito da 4 cifre "
+            "esadecimali, oppure '&' non seguito da un'entità HTML valida), oppure il contenuto "
+            "decodificato non corrisponde più al valore originale (es. numeri o parole chiave sostituiti "
+            "da caratteri inventati). Mantieni il frammento completo e applica una codifica sintatticamente "
+            "corretta e REVERSIBILE, senza troncare, inventare o corrompere il contenuto."
         ),
         "attribute-usage": (
             "La trasformazione non è stata riconosciuta come cambio strutturale rispetto all'input. "
@@ -481,6 +599,7 @@ class ObfuscatorAgent:
 
         payload = generation_result.payloads[0]
         technique = requested[0]
+        vuln_type = generation_result.vuln_type
         messages = self.prompt_builder(generation_result.payloads, technique)
         last_error: Optional[Exception] = None
 
@@ -511,7 +630,7 @@ class ObfuscatorAgent:
             except (ValueError, json.JSONDecodeError) as exc:
                 last_error = exc
                 previous_output = _extract_obfuscated_value(raw_output, payload.id) if raw_output else "(nessuna risposta ricevuta)"
-                detected_now = _detect_techniques(payload.raw, previous_output) if raw_output else []
+                detected_now = _detect_techniques(payload.raw, previous_output, vuln_type) if raw_output else []
                 logger.warning(
                     "Tentativo %d/%d non superato per payload=%s tecnica=%s: %s",
                     attempt,
@@ -574,6 +693,8 @@ class ObfuscatorAgent:
         if not generation_result.payloads:
             raise ValueError("generation_result non contiene payload da offuscare")
 
+        vuln_type = generation_result.vuln_type
+
         if technique_plan is None:
             if technique_hint:
                 manual = self._parse_technique_hint(technique_hint)
@@ -584,7 +705,7 @@ class ObfuscatorAgent:
                 technique_plan = build_technique_plan(
                     generation_result.payloads,
                     seed=plan_seed,
-                    vuln_type=generation_result.vuln_type,
+                    vuln_type=vuln_type,
                 )
 
         valid_ids = {payload.id for payload in generation_result.payloads}
@@ -625,7 +746,7 @@ class ObfuscatorAgent:
                     technique_hint=payload.technique_hint,
                 )
                 single_result = GenerationResult(
-                    vuln_type=generation_result.vuln_type,
+                    vuln_type=vuln_type,
                     context=generation_result.context,
                     payloads=[current_candidate],
                     model=generation_result.model,
@@ -634,7 +755,7 @@ class ObfuscatorAgent:
                 try:
                     step_result = self.obfuscate(single_result, technique_hint=technique)
                     current_text = step_result.items[0].obfuscated
-                    detected_after_steps = _detect_techniques(payload.raw, current_text)
+                    detected_after_steps = _detect_techniques(payload.raw, current_text, vuln_type)
                     if step_result.raw_model_output:
                         raw_outputs.append(step_result.raw_model_output)
                 except RuntimeError as exc:
@@ -657,7 +778,7 @@ class ObfuscatorAgent:
                 logger.warning("Payload %s non esportato: %s", payload.id, failure_reasons[payload.id])
                 continue
 
-            detected_final = _detect_techniques(payload.raw, current_text)
+            detected_final = _detect_techniques(payload.raw, current_text, vuln_type)
             failed_final = [name for name in requested if name not in detected_final]
             all_items.append(
                 ObfuscatedPayload(
@@ -674,7 +795,7 @@ class ObfuscatorAgent:
                 failure_reasons[payload.id] = "passaggi non riusciti: " + ", ".join(failed_steps)
 
         result = ObfuscationResult(
-            vuln_type=generation_result.vuln_type,
+            vuln_type=vuln_type,
             items=all_items,
             model=self.config.model,
             temperature=self.config.temperature,
@@ -732,7 +853,7 @@ class ObfuscatorAgent:
         _validate_payload_shape(obfuscated_text, original_payload.raw, generation_result.vuln_type)
 
         requested = requested_techniques or []
-        detected = _detect_techniques(original_payload.raw, obfuscated_text)
+        detected = _detect_techniques(original_payload.raw, obfuscated_text, generation_result.vuln_type)
         failed = [name for name in requested if name not in detected]
         plausible: Optional[bool] = all(name in detected for name in requested) if requested else None
 
