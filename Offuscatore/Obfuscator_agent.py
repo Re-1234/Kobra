@@ -27,6 +27,7 @@ from Offuscatore.techinique_planner import (
     build_technique_plan,
     normalise_technique_name,
 )
+from Generatore.sql_validator import SQLiValidator
 
 logger = logging.getLogger(__name__)
 
@@ -466,7 +467,13 @@ def _has_html_identifier_case_change(original_decoded: str, transformed_decoded:
     return False
 
 
-def _validate_payload_shape(payload: str, original: str, vuln_type: str) -> None:
+def _validate_payload_shape(
+    payload: str,
+    original: str,
+    vuln_type: str,
+    dbms: str = "unknown",
+    context_hint: str = "",
+) -> None:
     if not isinstance(payload, str) or not payload.strip():
         raise ValueError("Il payload restituito è vuoto o non testuale")
     if payload.strip() == original.strip():
@@ -490,11 +497,27 @@ def _validate_payload_shape(payload: str, original: str, vuln_type: str) -> None
                 "identificatori JavaScript; limita il case-mixing ai nomi HTML."
             )
 
-    # Controllo conservativo delle virgolette esterne. Gli escape vengono ignorati.
-    for quote in ("'", '"'):
-        unescaped_count = len(re.findall(rf"(?<!\\){re.escape(quote)}", payload))
-        if unescaped_count % 2:
-            raise ValueError(f"Virgolette {quote} non bilanciate: possibile output troncato")
+        # Il controllo di bilanciamento delle virgolette riguarda il frammento
+        # XSS/HTML restituito: per SQLi le virgolette del raw possono dipendere
+        # dalla query esterna e non devono essere valutate isolatamente.
+        for quote in ("'", '"'):
+            unescaped_count = len(re.findall(rf"(?<!\\){re.escape(quote)}", payload))
+            if unescaped_count % 2:
+                raise ValueError(f"Virgolette {quote} non bilanciate: possibile output troncato")
+
+    elif vuln_type.lower() in {"sqli", "sql-injection", "sql_injection"}:
+        decoded = _decode_common_encodings(payload)
+        assessment = SQLiValidator().validate_payload(
+            payload_id="obfuscated",
+            value=decoded,
+            dbms=dbms,
+            context_hint=context_hint,
+        )
+        if not assessment.accepted:
+            raise ValueError(
+                "La variante SQLi non supera i controlli statici: "
+                + " | ".join(assessment.issues)
+            )
 
 
 def _technique_feedback(
@@ -756,6 +779,8 @@ class ObfuscatorAgent:
                     id=payload.id,
                     raw=current_text,
                     technique_hint=payload.technique_hint,
+                    dbms=payload.dbms,
+                    context_hint=payload.context_hint,
                 )
                 single_result = GenerationResult(
                     vuln_type=vuln_type,
@@ -763,6 +788,7 @@ class ObfuscatorAgent:
                     payloads=[current_candidate],
                     model=generation_result.model,
                     temperature=generation_result.temperature,
+                    dbms=payload.dbms,
                 )
                 try:
                     step_result = self.obfuscate(single_result, technique_hint=technique)
@@ -801,6 +827,7 @@ class ObfuscatorAgent:
                     techniques_requested=requested,
                     techniques_detected=detected_final,
                     techniques_failed=failed_final,
+                    dbms=payload.dbms,
                 )
             )
             if failed_steps:
@@ -862,7 +889,13 @@ class ObfuscatorAgent:
         obfuscated_text = item["obfuscated"]
         if not isinstance(obfuscated_text, str):
             raise ValueError("Il campo 'obfuscated' deve essere una stringa")
-        _validate_payload_shape(obfuscated_text, original_payload.raw, generation_result.vuln_type)
+        _validate_payload_shape(
+            obfuscated_text,
+            original_payload.raw,
+            generation_result.vuln_type,
+            dbms=original_payload.dbms,
+            context_hint=original_payload.context_hint,
+        )
 
         requested = requested_techniques or []
         detected = _detect_techniques(original_payload.raw, obfuscated_text, generation_result.vuln_type)
@@ -881,6 +914,7 @@ class ObfuscatorAgent:
                     techniques_requested=list(requested),
                     techniques_detected=detected,
                     techniques_failed=failed,
+                    dbms=original_payload.dbms,
                 )
             ],
             model=self.config.model,

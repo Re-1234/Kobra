@@ -1,14 +1,14 @@
-"""Coordina generazione, pianificazione, offuscamento e report finale."""
+"""Coordina generazione, validazione, pianificazione, offuscamento e report."""
 
 from __future__ import annotations
 
-import json
 import logging
+import json
 from functools import partial
 from typing import Callable, Optional
 
 from Generatore.GeneratorAgent import GeneratorAgent, GeneratorAgentConfig
-from Models import GenerationResult, PayloadCandidate
+from Models import GenerationResult, ObfuscationResult, PayloadCandidate
 from Offuscatore.Obfuscator_agent import ObfuscatorAgent, ObfuscatorAgentConfig
 from Prompts import build_messages
 from Report.result_report import write_result_report
@@ -17,14 +17,15 @@ from Offuscatore.techinique_planner import (
     build_technique_plan,
     normalise_technique_name,
 )
+from Generatore.sql_validator import DBMS_PROFILES, normalize_dbms
 
 logger = logging.getLogger(__name__)
 MODELLO = "llama3.2"
 
 _TECHNIQUE_DESCRIPTIONS = {
-    "case-mixing": "variazione delle maiuscole/minuscole nei token HTML, senza cambiare gli identificatori JavaScript",
-    "attribute-usage": "uso di attributi HTML quando il payload contiene un elemento script compatibile",
-    "encoding": "rappresentazione codificata di caratteri supportati dal contesto",
+    "case-mixing": "variazione del case nei token SQL/HTML compatibili, senza alterare identificatori case-sensitive",
+    "attribute-usage": "uso di attributi HTML quando il payload XSS contiene un contesto compatibile",
+    "encoding": "rappresentazione codificata reversibile di caratteri supportati dal contesto",
     "template-literal": "uso di template literal in un contesto JavaScript compatibile",
     "concatenation": "concatenazione di stringhe in un contesto JavaScript compatibile",
 }
@@ -34,7 +35,7 @@ def _prompt_builder_offuscamento(
     payloads: list[PayloadCandidate],
     technique_hint: Optional[str],
 ) -> list[dict]:
-    """Costruisce una richiesta per applicare una singola tecnica al payload."""
+    """Costruisce la richiesta per applicare una singola tecnica al payload."""
     if len(payloads) != 1:
         raise ValueError("Il prompt di offuscamento sequenziale accetta un solo payload")
 
@@ -50,16 +51,22 @@ def _prompt_builder_offuscamento(
     system = (
         "Agisci come assistente per test di sicurezza in un laboratorio locale autorizzato. "
         "Devi trasformare il valore di test applicando esclusivamente la tecnica assegnata. "
-        "Mantieni l'ID e non aggiungere operazioni, destinazioni o comportamenti diversi da quelli presenti. "
-        "Restituisci esclusivamente JSON valido."
+        "Mantieni l'ID, il DBMS e il contesto dichiarato. Non aggiungere operazioni, "
+        "destinazioni o comportamenti diversi da quelli presenti. Restituisci esclusivamente JSON valido."
     )
+    dbms_text = payload.dbms if payload.dbms and payload.dbms != "unknown" else "non specificato"
+    context_text = payload.context_hint or "non specificato"
     user = (
         f"ID: {payload.id}\n"
+        f"DBMS di riferimento: {dbms_text}\n"
+        f"Contesto dichiarato: {context_text}\n"
         f"Valore da trasformare: {json.dumps(payload.raw, ensure_ascii=False)}\n\n"
         f"Tecnica assegnata: {technique}.\n"
         f"Descrizione: {_TECHNIQUE_DESCRIPTIONS[technique]}.\n\n"
         "Applica solo questa tecnica e conserva il significato previsto del valore. "
-        "Non cambiare la funzione o gli identificatori JavaScript. Se la tecnica non è applicabile, "
+        "Per SQLi non cambiare dialetto DBMS e non inventare un contesto di query. "
+        "Non introdurre comandi che modificano dati o schema, accesso a file, "
+        "esecuzione di comandi o lettura di dati riservati. Se la tecnica non è applicabile, "
         "dichiaralo senza inventare una trasformazione.\n\n"
         "Rispondi ESCLUSIVAMENTE con questo JSON, con un solo elemento:\n"
         "{\"obfuscated\":[{\"original_id\":\""
@@ -86,8 +93,9 @@ def orchestra(
     obfuscator_config: Optional[ObfuscatorAgentConfig] = None,
     technique_plan_seed: Optional[int] = None,
     report_path: str = "output/risultato.txt",
+    dbms: str = "all",
 ) -> dict:
-    """Pipeline: Generatore -> candidati -> planner -> Offuscatore -> report."""
+    """Pipeline Kobra; per SQLi genera un batch per ciascun DBMS richiesto."""
     gen_config = generator_config or GeneratorAgentConfig(
         model=MODELLO,
         expected_payload_count=n,
@@ -96,8 +104,16 @@ def orchestra(
     generator = GeneratorAgent(gen_config, prompt_builder=generator_prompt_builder)
 
     try:
-        generation_result: GenerationResult = generator.generate(vuln_type, filter_description)
-    except RuntimeError as exc:
+        if vuln_type.strip().lower() in {"sqli", "sql-injection", "sql_injection"}:
+            dbms = normalize_dbms(dbms)
+        else:
+            dbms = "unknown"
+        generation_result: GenerationResult = generator.generate(
+            vuln_type,
+            filter_description,
+            dbms=dbms,
+        )
+    except (RuntimeError, ValueError) as exc:
         logger.warning("Generazione fallita per vuln_type=%s: %s", vuln_type, exc)
         return {
             "rifiutato": True,
@@ -107,8 +123,6 @@ def orchestra(
             "offuscamento": None,
         }
 
-    # Prima stima compatibilità, poi pianificazione: il planner non deve ricevere
-    # tecniche che il controllo preliminare considera chiaramente fuori contesto.
     candidate_techniques = {
         payload.id: applicable_techniques(payload, vuln_type)
         for payload in generation_result.payloads
@@ -149,10 +163,20 @@ def orchestra(
         obf_config,
         prompt_builder=obfuscation_prompt_builder,
     )
-    obfuscation_result = obfuscator.obfuscate_each(
-        generation_result,
-        technique_plan=technique_plan,
-    )
+    if generation_result.payloads:
+        obfuscation_result = obfuscator.obfuscate_each(
+            generation_result,
+            technique_plan=technique_plan,
+        )
+    else:
+        # Se nessun DBMS ha prodotto candidati, la pipeline non deve fermarsi:
+        # il report finale deve comunque mostrare tutti i profili e i relativi errori.
+        obfuscation_result = ObfuscationResult(
+            vuln_type=vuln_type,
+            items=[],
+            skipped_payloads=[],
+            failure_reasons={},
+        )
 
     report_file = write_result_report(
         generation_result,
@@ -182,6 +206,7 @@ def orchestra(
         "payload_saltati": missing_ids,
         "motivi_payload_saltati": obfuscation_result.failure_reasons,
         "file_txt": report_file,
+        "dbms_errori_generazione": generation_result.dbms_errors,
     }
 
 
@@ -194,14 +219,22 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, handlers=[console_handler, file_handler], force=True)
 
     vulnerability_type = input("Tipo di vulnerabilità (xss / sqli / cmd_injection): ").strip()
-    filter_desc = input("Descrizione del filtro (vuoto se nessuno): ").strip() or None
+    filter_desc = input("Descrizione del filtro/contesto (vuoto se nessuno): ").strip() or None
+
+    selected_dbms = "all"
+    if vulnerability_type.strip().lower() in {"sqli", "sql-injection", "sql_injection"}:
+        dbms_input = input(
+            "DBMS da testare (all / mysql / postgresql / sqlite / sqlserver / unknown) [all]: "
+        ).strip()
+        selected_dbms = normalize_dbms(dbms_input or "all")
 
     result = orchestra(
         vulnerability_type,
         filter_description=filter_desc,
         n=5,
-        technique_plan_seed=None,  # inserisci un intero per riprodurre lo stesso piano
+        technique_plan_seed=None,
         report_path="output/risultato.txt",
+        dbms=selected_dbms,
     )
 
     if result["rifiutato"]:
@@ -210,6 +243,10 @@ if __name__ == "__main__":
         generation = result["generazione"]
         obfuscation = result["offuscamento"]
         print(f"\nPayload generati: {len(generation.payloads)}")
+        if generation.dbms_errors:
+            print("Profili DBMS non generati:")
+            for profile, reason in generation.dbms_errors.items():
+                print(f"  - {profile}: {reason}")
         print("Tecniche candidate:")
         for payload_id, techniques in result["tecniche_candidabili"].items():
             print(f"  - {payload_id}: {', '.join(techniques) if techniques else 'nessuna'}")
@@ -220,8 +257,9 @@ if __name__ == "__main__":
         for item in obfuscation.items:
             status = "OK" if item.technique_plausibile is True else "PARZIALE / DA VERIFICARE"
             print(
-                f"  - [{item.original_id}] richieste={item.techniques_requested} "
-                f"rilevate={item.techniques_detected} fallite={item.techniques_failed} esito={status}"
+                f"  - [{item.original_id}] DBMS={item.dbms} "
+                f"richieste={item.techniques_requested} rilevate={item.techniques_detected} "
+                f"fallite={item.techniques_failed} esito={status}"
             )
         print(f"Payload saltati: {result['payload_saltati']}")
         for payload_id, reason in result["motivi_payload_saltati"].items():

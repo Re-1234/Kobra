@@ -1,8 +1,4 @@
-"""Modelli dati condivisi tra gli agenti del progetto Kobra.
-
-Questa versione mantiene compatibilita' con l'ObfuscatorAgent che produce
-anche la lista dei payload saltati e le motivazioni dei fallimenti.
-"""
+"""Modelli dati condivisi tra gli agenti del progetto Kobra."""
 
 from __future__ import annotations
 
@@ -12,16 +8,18 @@ from typing import Optional
 
 @dataclass
 class PayloadCandidate:
-    """Un singolo payload prodotto dall'Agente Generatore."""
+    """Un candidato generato, eventualmente associato a un DBMS e a un contesto."""
 
     id: str
     raw: str
     technique_hint: str = ""
+    dbms: str = "unknown"
+    context_hint: str = ""
 
 
 @dataclass
 class GenerationResult:
-    """Output completo dell'Agente Generatore."""
+    """Output completo del GeneratorAgent, anche aggregato su più DBMS."""
 
     vuln_type: str
     context: str
@@ -29,6 +27,11 @@ class GenerationResult:
     model: str = ""
     temperature: float = 0.0
     raw_model_output: str = ""
+    dbms: str = "unknown"
+    dbms_errors: dict[str, str] = field(default_factory=dict)
+    # Errori di validazione/riparazione associati al singolo ID.
+    # Gli elementi con errore non entrano in payloads e non raggiungono l'Offuscatore.
+    candidate_errors: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -45,6 +48,7 @@ class ObfuscatedPayload:
     techniques_requested: list[str] = field(default_factory=list)
     techniques_detected: list[str] = field(default_factory=list)
     techniques_failed: list[str] = field(default_factory=list)
+    dbms: str = "unknown"
 
 
 @dataclass
@@ -56,9 +60,7 @@ class ObfuscationResult:
     model: str = ""
     temperature: float = 0.0
     raw_model_output: str = ""
-    # ID dei payload per cui nessuna trasformazione e' stata completata.
     skipped_payloads: list[str] = field(default_factory=list)
-    # Motivazione associata a ciascun payload/ID saltato.
     failure_reasons: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:

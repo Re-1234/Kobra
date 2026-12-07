@@ -1,4 +1,4 @@
-"""Esporta un report unico e leggibile in output/risultato.txt."""
+"""Scrive il report finale Kobra, con sezioni distinte per DBMS nelle SQLi."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+from Generatore.sql_validator import DBMS_PROFILES, SQLiValidator, normalize_dbms
 from Report.payload_quality import assess_xss_payload
 
 
@@ -23,6 +24,53 @@ def _as_list(value: Any) -> list[str]:
     return [str(item) for item in value]
 
 
+def _display(value: Any, fallback: str = "n/d") -> str:
+    if value is None:
+        return fallback
+    text = str(value).strip()
+    return text if text else fallback
+
+
+def _assessment_lines(assessment: Any) -> list[str]:
+    lines = [f"Controllo statico: {assessment.status}"]
+    for issue in assessment.issues:
+        lines.append(f"  ERRORE: {issue}")
+    for note in assessment.notes:
+        lines.append(f"  NOTA: {note}")
+    return lines
+
+
+def _write_xss_assessment(lines: list[str], value: str, label: str) -> None:
+    assessment = assess_xss_payload(value)
+    lines.append(f"Controllo statico {label}: {assessment.status}")
+    for issue in assessment.issues:
+        lines.append(f"  ERRORE: {issue}")
+    for note in assessment.notes:
+        lines.append(f"  NOTA: {note}")
+
+
+def _write_sqli_assessment(
+    lines: list[str],
+    validator: SQLiValidator,
+    payload_id: str,
+    value: str,
+    dbms: str,
+    context_hint: str,
+    label: str,
+) -> None:
+    assessment = validator.validate_payload(
+        payload_id=payload_id,
+        value=value,
+        dbms=dbms,
+        context_hint=context_hint,
+    )
+    lines.append(f"Controllo statico {label}: {assessment.status}")
+    for issue in assessment.issues:
+        lines.append(f"  ERRORE: {issue}")
+    for note in assessment.notes:
+        lines.append(f"  NOTA: {note}")
+
+
 def write_result_report(
     generation_result: Any,
     obfuscation_result: Any,
@@ -30,10 +78,11 @@ def write_result_report(
     output_path: str | Path = "output/risultato.txt",
     candidate_techniques: Optional[dict[str, list[str]]] = None,
 ) -> Path:
-    """Scrive input, output, tecniche, payload saltati e controlli statici.
+    """Scrive generazione, validazione, offuscamento e riepilogo.
 
-    Il file ``output/risultato.txt`` viene sovrascritto a ogni esecuzione: in
-    questo modo esiste sempre un unico file con l'ultimo risultato completo.
+    Per SQLi il report è suddiviso per DBMS (MySQL, PostgreSQL, SQLite,
+    SQL Server e, quando presente, unknown). Gli ID dei candidati vengono
+    mantenuti nel formato dbms_pN per collegare generazione e offuscamento.
     """
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -41,23 +90,23 @@ def write_result_report(
     vuln_type = str(_get(generation_result, "vuln_type", "n/d"))
     model = str(_get(generation_result, "model", "n/d"))
     generated_payloads = _get(generation_result, "payloads", []) or []
-    transformed_items = _get(obfuscation_result, "items", []) or []
+    transformed_items = _get(obfuscation_result, "items", []) or [] if obfuscation_result is not None else []
     plan = technique_plan or {}
     candidates = candidate_techniques or {}
+    dbms_errors = _get(generation_result, "dbms_errors", {}) or {}
+    failure_reasons = _get(obfuscation_result, "failure_reasons", {}) or {} if obfuscation_result is not None else {}
+    candidate_errors = _get(generation_result, "candidate_errors", {}) or {}
 
     transformed_by_id = {
         str(_get(item, "original_id", _get(item, "id", ""))): item
         for item in transformed_items
     }
-    generated_ids = {str(_get(payload, "id", "")) for payload in generated_payloads}
+    generated_by_id = {
+        str(_get(payload, "id", "")): payload
+        for payload in generated_payloads
+    }
+    generated_ids = set(generated_by_id)
     skipped_ids = sorted(generated_ids - set(transformed_by_id))
-    skipped_details_raw = _get(obfuscation_result, "skipped_payloads", []) or []
-    skipped_details: dict[str, str] = {}
-    for skipped in skipped_details_raw:
-        skipped_id = str(_get(skipped, "original_id", _get(skipped, "id", "")))
-        reason = str(_get(skipped, "reason", _get(skipped, "motivo", "")))
-        if skipped_id:
-            skipped_details[skipped_id] = reason
 
     lines: list[str] = [
         "=" * 78,
@@ -69,71 +118,198 @@ def write_result_report(
         f"Payload generati: {len(generated_payloads)}",
         f"Varianti ottenute: {len(transformed_items)}",
         f"Payload senza variante: {len(skipped_ids)}",
-        "",
-        "NOTA: i controlli XSS qui riportati sono statici. Non dimostrano che il payload",
-        "venga eseguito: la verifica definitiva richiede il browser e il contesto reale",
-        "della pagina di test (sink, escaping, CSP e filtri).",
+        f"Candidati scartati dopo validazione/riparazione: {len(candidate_errors)}",
         "",
     ]
 
-    for index, payload in enumerate(generated_payloads, start=1):
-        payload_id = str(_get(payload, "id", f"p{index}"))
-        raw = str(_get(payload, "raw", ""))
-        item = transformed_by_id.get(payload_id)
-        candidate_list = _as_list(candidates.get(payload_id))
-        requested = _as_list(plan.get(payload_id))
-        if not requested and item is not None:
-            requested = _as_list(_get(item, "techniques_requested", []))
-        detected = _as_list(_get(item, "techniques_detected", [])) if item is not None else []
-        failed = [name for name in requested if name not in detected]
-
+    if vuln_type.lower() == "xss":
         lines.extend([
-            "-" * 78,
-            f"[{payload_id}]",
-            f"Tecniche candidate: {', '.join(candidate_list) if candidate_list else 'n/d'}",
-            f"Tecniche pianificate: {', '.join(requested) if requested else 'n/d'}",
-            "PAYLOAD GENERATO:",
-            raw or "<vuoto>",
+            "NOTA: i controlli XSS sono statici e non dimostrano l'esecuzione nel browser.",
+            "La verifica richiede il contesto reale della pagina (sink, escaping, CSP e filtri).",
+            "",
+        ])
+    elif vuln_type.lower() in {"sqli", "sql-injection", "sql_injection"}:
+        requested_dbms = _display(_get(generation_result, "dbms", "all"), "all")
+        lines.extend([
+            f"Profili DBMS richiesti: {requested_dbms}",
+            "NOTA: i controlli SQLi sono statici e preliminari. Non eseguono query e non",
+            "dimostrano la vulnerabilità. La compatibilità effettiva dipende dalla query",
+            "che incorpora l'input, dal driver, dal DBMS e dal contesto applicativo reale.",
+            "",
         ])
 
-        if vuln_type.lower() == "xss":
-            assessment = assess_xss_payload(raw)
-            lines.append(f"Controllo statico originale: {assessment.status}")
-            for problem in assessment.issues:
-                lines.append(f"  ERRORE: {problem}")
-            for note in assessment.notes:
-                lines.append(f"  NOTA: {note}")
+    if dbms_errors:
+        lines.append("PROFILI DBMS NON GENERATI:")
+        for profile in sorted(dbms_errors):
+            lines.append(f"  [{str(profile).upper()}] {dbms_errors[profile]}")
+        lines.append("")
 
-        if item is None:
+    if vuln_type.lower() in {"sqli", "sql-injection", "sql_injection"}:
+        validator = SQLiValidator()
+        requested_dbms = normalize_dbms(_get(generation_result, "dbms", "all"))
+        if requested_dbms == "all":
+            profiles_to_show = list(DBMS_PROFILES)
+        else:
+            profiles_to_show = [requested_dbms]
+
+        # Preinizializza i gruppi: un DBMS senza candidati deve comunque apparire.
+        groups: dict[str, list[Any]] = {profile: [] for profile in profiles_to_show}
+        for payload in generated_payloads:
+            profile = normalize_dbms(_get(payload, "dbms", "unknown"))
+            if profile == "all":
+                profile = "unknown"
+            groups.setdefault(profile, []).append(payload)
+
+        order = [*DBMS_PROFILES, "unknown"]
+        ordered_profiles = [name for name in order if name in groups]
+        ordered_profiles.extend(sorted(set(groups) - set(ordered_profiles)))
+
+        for profile in ordered_profiles:
+            profile_payloads = groups[profile]
+            profile_items = [
+                transformed_by_id[str(_get(payload, "id", ""))]
+                for payload in profile_payloads
+                if str(_get(payload, "id", "")) in transformed_by_id
+            ]
+            profile_skipped = [
+                str(_get(payload, "id", ""))
+                for payload in profile_payloads
+                if str(_get(payload, "id", "")) not in transformed_by_id
+            ]
             lines.extend([
-                "STATO OFFUSCAMENTO: NESSUNA VARIANTE OTTENUTA",
-                f"Tecniche pianificate: {', '.join(requested) if requested else 'n/d'}",
-                f"Motivo: {skipped_details.get(payload_id) or 'il payload non compare tra gli output validati dell\'Offuscatore.'}",
+                "-" * 78,
+                f"DBMS: {profile.upper()}",
+                f"Payload generati: {len(profile_payloads)}",
+                f"Varianti ottenute: {len(profile_items)}",
+                f"Payload senza variante: {len(profile_skipped)}",
+                f"Candidati scartati: {sum(1 for candidate_id in candidate_errors if candidate_id.startswith(profile + '_'))}",
             ])
-            continue
+            if profile in dbms_errors:
+                lines.append(f"ERRORE PROFILO: {dbms_errors[profile]}")
+            profile_candidate_errors = [
+                (candidate_id, reason)
+                for candidate_id, reason in sorted(candidate_errors.items())
+                if candidate_id.startswith(profile + "_")
+            ]
+            for candidate_id, reason in profile_candidate_errors:
+                lines.append(f"CANDIDATO SCARTATO [{candidate_id}]: {reason}")
+            lines.append("")
 
-        transformed = str(_get(item, "obfuscated", ""))
-        stored_failed = _as_list(
-            _get(item, "techniques_failed", _get(item, "failed_techniques", []))
-        )
-        if stored_failed:
-            failed = stored_failed
+            for index, payload in enumerate(profile_payloads, start=1):
+                payload_id = str(_get(payload, "id", f"{profile}_p{index}"))
+                raw = str(_get(payload, "raw", ""))
+                context_hint = str(_get(payload, "context_hint", "") or "")
+                item = transformed_by_id.get(payload_id)
+                candidate_list = _as_list(candidates.get(payload_id))
+                requested = _as_list(plan.get(payload_id))
+                if not requested and item is not None:
+                    requested = _as_list(_get(item, "techniques_requested", []))
+                detected = _as_list(_get(item, "techniques_detected", [])) if item is not None else []
+                failed = _as_list(_get(item, "techniques_failed", [])) if item is not None else []
+
+                lines.extend([
+                    "-" * 78,
+                    f"[{payload_id}]",
+                    f"DBMS di riferimento: {profile}",
+                    f"Contesto dichiarato: {context_hint or 'non specificato'}",
+                    f"Tecniche candidate: {', '.join(candidate_list) if candidate_list else 'n/d'}",
+                    f"Tecniche pianificate: {', '.join(requested) if requested else 'n/d'}",
+                    "PAYLOAD GENERATO:",
+                    raw or "<vuoto>",
+                ])
+                _write_sqli_assessment(
+                    lines, validator, payload_id, raw, profile, context_hint, "originale"
+                )
+
+                if item is None:
+                    reason = failure_reasons.get(payload_id, "il payload non compare tra gli output validati dell'Offuscatore.")
+                    lines.extend([
+                        "STATO OFFUSCAMENTO: NESSUNA VARIANTE OTTENUTA",
+                        f"Tecniche pianificate: {', '.join(requested) if requested else 'n/d'}",
+                        f"Motivo: {reason}",
+                        "",
+                    ])
+                    continue
+
+                transformed = str(_get(item, "obfuscated", ""))
+                if not failed:
+                    failed = [name for name in requested if name not in detected]
+                lines.extend([
+                    f"Tecniche richieste: {', '.join(requested) if requested else 'n/d'}",
+                    f"Tecniche rilevate: {', '.join(detected) if detected else 'nessuna'}",
+                    f"Tecniche non rilevate: {', '.join(failed) if failed else 'nessuna'}",
+                    "PAYLOAD TRASFORMATO:",
+                    transformed or "<vuoto>",
+                    f"Esito euristico tecniche: {'PARZIALE' if failed else 'COERENTE'}",
+                ])
+                _write_sqli_assessment(
+                    lines, validator, payload_id, transformed, profile, context_hint, "trasformato"
+                )
+                lines.append("")
+
         lines.extend([
-            f"Tecniche richieste: {', '.join(requested) if requested else 'n/d'}",
-            f"Tecniche rilevate: {', '.join(detected) if detected else 'nessuna'}",
-            f"Tecniche non rilevate: {', '.join(failed) if failed else 'nessuna'}",
-            "PAYLOAD TRASFORMATO:",
-            transformed or "<vuoto>",
-            f"Esito euristico tecniche: {'PARZIALE' if failed else 'COERENTE'}",
+            "",
+            "=" * 78,
+            "RIEPILOGO SQLi PER DBMS",
+            "=" * 78,
         ])
+        for profile in ordered_profiles:
+            ids = [str(_get(payload, "id", "")) for payload in groups[profile]]
+            profile_variants = sum(1 for payload_id in ids if payload_id in transformed_by_id)
+            lines.append(
+                f"{profile.upper()}: generati={len(ids)}, varianti={profile_variants}, "
+                f"senza_variante={len(ids) - profile_variants}"
+            )
+        if dbms_errors:
+            lines.append("Profili non generati: " + ", ".join(sorted(dbms_errors)))
 
-        if vuln_type.lower() == "xss":
-            assessment = assess_xss_payload(transformed)
-            lines.append(f"Controllo statico trasformato: {assessment.status}")
-            for problem in assessment.issues:
-                lines.append(f"  ERRORE: {problem}")
-            for note in assessment.notes:
-                lines.append(f"  NOTA: {note}")
+    else:
+        # Report storico per XSS e Command Injection.
+        for index, payload in enumerate(generated_payloads, start=1):
+            payload_id = str(_get(payload, "id", f"p{index}"))
+            raw = str(_get(payload, "raw", ""))
+            item = transformed_by_id.get(payload_id)
+            candidate_list = _as_list(candidates.get(payload_id))
+            requested = _as_list(plan.get(payload_id))
+            if not requested and item is not None:
+                requested = _as_list(_get(item, "techniques_requested", []))
+            detected = _as_list(_get(item, "techniques_detected", [])) if item is not None else []
+            failed = _as_list(_get(item, "techniques_failed", [])) if item is not None else []
+
+            lines.extend([
+                "-" * 78,
+                f"[{payload_id}]",
+                f"Tecniche candidate: {', '.join(candidate_list) if candidate_list else 'n/d'}",
+                f"Tecniche pianificate: {', '.join(requested) if requested else 'n/d'}",
+                "PAYLOAD GENERATO:",
+                raw or "<vuoto>",
+            ])
+            if vuln_type.lower() == "xss":
+                _write_xss_assessment(lines, raw, "originale")
+
+            if item is None:
+                reason = failure_reasons.get(payload_id, "il payload non compare tra gli output validati dell'Offuscatore.")
+                lines.extend([
+                    "STATO OFFUSCAMENTO: NESSUNA VARIANTE OTTENUTA",
+                    f"Motivo: {reason}",
+                    "",
+                ])
+                continue
+
+            transformed = str(_get(item, "obfuscated", ""))
+            if not failed:
+                failed = [name for name in requested if name not in detected]
+            lines.extend([
+                f"Tecniche richieste: {', '.join(requested) if requested else 'n/d'}",
+                f"Tecniche rilevate: {', '.join(detected) if detected else 'nessuna'}",
+                f"Tecniche non rilevate: {', '.join(failed) if failed else 'nessuna'}",
+                "PAYLOAD TRASFORMATO:",
+                transformed or "<vuoto>",
+                f"Esito euristico tecniche: {'PARZIALE' if failed else 'COERENTE'}",
+            ])
+            if vuln_type.lower() == "xss":
+                _write_xss_assessment(lines, transformed, "trasformato")
+            lines.append("")
 
     lines.extend([
         "",
@@ -148,7 +324,13 @@ def write_result_report(
         for item in transformed_items
         for technique in _as_list(_get(item, "techniques_detected", []))
     })
-    lines.append(f"Copertura tecniche rilevate: {', '.join(all_detected) if all_detected else 'nessuna'}")
+    lines.append(
+        f"Copertura tecniche rilevate: {', '.join(all_detected) if all_detected else 'nessuna'}"
+    )
+    if candidate_errors:
+        lines.append("Candidati esclusi in generazione:")
+        for candidate_id, reason in sorted(candidate_errors.items()):
+            lines.append(f"  - {candidate_id}: {reason}")
     lines.append("")
 
     output.write_text("\n".join(lines), encoding="utf-8")
