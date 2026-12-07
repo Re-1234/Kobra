@@ -132,13 +132,18 @@ def write_result_report(
         ])
     elif vuln_type.lower() in {"sqli", "sql-injection", "sql_injection"}:
         requested_dbms = _display(_get(generation_result, "dbms", "all"), "all")
+        supplied_context = str(_get(generation_result, "context", "") or "<non fornito>")
+        has_query_template = supplied_context.count("__KOBRA_INPUT__") == 1
         lines.extend([
             f"Profili DBMS richiesti: {requested_dbms}",
-            "Query SQL di laboratorio:",
-            str(_get(generation_result, "context", "") or "<non fornita>"),
+            "Query SQL di laboratorio:" if has_query_template else "Descrizione del contesto applicativo:",
+            supplied_context,
+            "Modalità di validazione: query concreta (parser SQL)" if has_query_template else
+            "Modalità di validazione: descrittiva (euristiche; query reale non fornita)",
             "NOTA: i controlli SQLi sono statici e preliminari. Non eseguono query e non",
-            "dimostrano la vulnerabilità. La compatibilità effettiva dipende dalla query",
-            "che incorpora l'input, dal driver, dal DBMS e dal contesto applicativo reale.",
+            "dimostrano la vulnerabilità. In modalità descrittiva non è possibile provare",
+            "che il frammento modifichi la query effettiva; serve il codice/query reale",
+            "o una verifica controllata per confermare la compatibilità.",
             "",
         ])
 

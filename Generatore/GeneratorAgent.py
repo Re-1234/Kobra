@@ -112,10 +112,16 @@ class GeneratorAgent:
             return self._generate_single(vuln_type, filter_description, dbms="unknown")
 
         from Generatore.sql_validator import SQL_INPUT_PLACEHOLDER
-        if not filter_description or filter_description.count(SQL_INPUT_PLACEHOLDER) != 1:
+        context_text = (filter_description or "").strip()
+        if not context_text:
             raise ValueError(
-                "Per SQLi serve una query di laboratorio con un solo segnaposto "
-                f"{SQL_INPUT_PLACEHOLDER!r} nel punto d'inserimento."
+                "Per SQLi è obbligatorio descrivere il contesto applicativo e gli input da testare. "
+                "La query SQL con un segnaposto è facoltativa."
+            )
+        if SQL_INPUT_PLACEHOLDER in context_text and context_text.count(SQL_INPUT_PLACEHOLDER) != 1:
+            raise ValueError(
+                f"La query SQL opzionale deve contenere esattamente un segnaposto "
+                f"{SQL_INPUT_PLACEHOLDER!r}, oppure va fornita una descrizione in linguaggio naturale."
             )
 
         selected_dbms = normalize_dbms(dbms)
@@ -667,16 +673,37 @@ class GeneratorAgent:
         filter_description: Optional[str],
         repair_attempt: int,
     ) -> list[dict]:
-        """Costruisce feedback SQLi usando la query modello fornita dall'utente."""
+        """Costruisce feedback SQLi sia per query nota sia per contesto descrittivo."""
+        from Generatore.sql_validator import SQL_INPUT_PLACEHOLDER
+
         system_prompt = next(
             (str(message.get("content", "")) for message in base_messages if message.get("role") == "system"),
             "Assistente per test SQL non distruttivi in un laboratorio autorizzato.",
         )
         original_user_prompt = next(
             (str(message.get("content", "")) for message in reversed(base_messages) if message.get("role") == "user"),
-            "Generazione di candidati SQLi per un laboratorio locale.",
+            "Generazione di input di verifica SQLi per un laboratorio locale.",
         )
+        context_text = (filter_description or "").strip()
+        has_query_template = context_text.count(SQL_INPUT_PLACEHOLDER) == 1
         issue_text = "\n".join(f"- {issue}" for issue in issues) or "- candidato non valido"
+
+        if has_query_template:
+            context_rules = (
+                "È stata fornita una query concreta con segnaposto. Usa esclusivamente quella query; "
+                "non cambiarne tabelle, colonne, alias o struttura. Il valore raw deve essere "
+                "analizzato sostituendolo al segnaposto."
+            )
+        else:
+            context_rules = (
+                "È stata fornita soltanto una descrizione in linguaggio naturale, non la query reale. "
+                "Usala come ipotesi sul tipo di applicazione e sui campi di input, senza inventare "
+                "tabelle, colonne, nomi di funzioni o una query effettivamente usata dal backend. "
+                "Restituisci un singolo valore di test adatto al campo indicato e non dichiarare "
+                "che sia compatibile con una query non conosciuta. Se la correzione richiederebbe "
+                "di indovinare il contesto, mantieni il candidato non valido."
+            )
+
         user_prompt = f"""CONTESTO ORIGINALE E REGOLE DEL PROFILO:
 {original_user_prompt}
 
@@ -685,7 +712,8 @@ Correggi SOLTANTO il candidato indicato. Non rigenerare gli altri ID.
 
 ID da mantenere esattamente: {candidate.id}
 DBMS/dialetto di destinazione: {candidate.dbms or 'unknown'}
-Contesto dichiarato: {candidate.context_hint or filter_description or 'non specificato'}
+Descrizione del contesto fornita dall'utente: {context_text or 'non specificato'}
+Contesto specifico del candidato: {candidate.context_hint or 'non specificato'}
 Valore raw da correggere:
 {candidate.raw}
 
@@ -693,12 +721,13 @@ ERRORI RILEVATI DAL VALIDATORE:
 {issue_text}
 
 ISTRUZIONI:
-- Usa ESCLUSIVAMENTE la query di laboratorio e il segnaposto indicato nel contesto originale.
-- Correggi il valore raw in modo che la query completa, dopo la sostituzione, sia una singola SELECT analizzabile nel dialetto richiesto.
-- Non inventare tabelle, colonne o alias; non restituire una query completa nel campo raw.
-- Se non esiste una correzione coerente con la query, non inventare testo: mantieni il candidato non valido.
-- Non introdurre istruzioni multiple, comandi che modificano dati/schema, accesso a file, esecuzione di comandi o lettura di dati riservati.
+- {context_rules}
+- Il campo raw deve contenere esclusivamente un valore di input, non una query completa.
+- Non produrre login bypass, tautologie booleane, troncamento tramite commenti, UNION,
+  query multiple, lettura/esfiltrazione di dati o operazioni che modificano dati/schema.
+- Non accedere a file, credenziali, shell o funzioni amministrative.
 - Mantieni lo stesso ID e conserva technique_hint quando ancora valido.
+- Se non esiste una correzione coerente e non distruttiva, non inventare testo.
 
 Restituisci ESCLUSIVAMENTE un oggetto JSON valido con la seguente struttura e UN SOLO elemento nell'array payloads:
 {{
@@ -707,7 +736,7 @@ Restituisci ESCLUSIVAMENTE un oggetto JSON valido con la seguente struttura e UN
       "id": "{candidate.id}",
       "raw": "valore corretto",
       "technique_hint": "...",
-      "context_hint": "..."
+      "context_hint": "campo o contesto di input, con le incertezze note"
     }}
   ]
 }}

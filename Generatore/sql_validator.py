@@ -1,10 +1,9 @@
 """Validazione statica preliminare di candidati SQLi per più dialetti.
 
 Il validatore non esegue query e non dimostra una vulnerabilità nell'applicazione.
-Richiede la query di laboratorio con un singolo segnaposto __KOBRA_INPUT__.
-Il frammento raw viene sostituito nel template e la query completa viene analizzata
-nel dialetto selezionato. In questo modo è possibile distinguere una semplice
-stringa/valore da un input che modifica la struttura sintattica della query.
+Supporta due modalità: query di laboratorio con un singolo segnaposto
+__KOBRA_INPUT__ (controllo contestuale tramite parser) oppure descrizione testuale
+del contesto (soli controlli euristici, senza fingere di conoscere la query reale).
 
 I controlli sono conservativi e orientati a:
 - rifiutare input vuoti o privi di struttura SQL riconoscibile;
@@ -66,11 +65,17 @@ _DIALECT_HIGH_RISK = {
     "sqlserver": re.compile(r"\b(xp_cmdshell|openrowset|opendatasource|waitfor)\b", re.I),
 }
 
-# Elementi indicativi di una condizione o di un'espressione SQL. Il controllo
-# serve solo a scartare valori ovvi come stringhe singole o parole isolate.
+# Elementi indicativi di una condizione o di un'espressione SQL. Non basta
+# una parola isolata (ad esempio NULL) per riconoscere una struttura.
 _SQL_STRUCTURE_RE = re.compile(
-    r"\b(and|or|not|is|null|like|between|in|exists|case|when|then|where|"
-    r"select|union|having|like)\b|(?:=|<>|!=|<=|>=|<|>)",
+    r"\b(and|or|not|is|like|between|in|exists|case|when|then|where|"
+    r"select|union|having)\b|(?:=|<>|!=|<=|>=|<|>)",
+    re.IGNORECASE,
+)
+_BOUNDARY_PROBE_RE = re.compile(r"""^[A-Za-z0-9 _.-]{0,80}['"\\)]$""")
+_BOOLEAN_TAUTOLOGY_RE = re.compile(
+    r"""\bor\s+(?:1\s*=\s*1|0\s*=\s*0|true\b|false\s*=\s*false|
+    '([^']+)'\s*=\s*'\1'|"([^"]+)"\s*=\s*"\2")""",
     re.IGNORECASE,
 )
 
@@ -256,11 +261,12 @@ def _ast_shape(node: Any) -> Any:
 
 
 class SQLiValidator:
-    """Valida frammenti SQL nel contesto della query che li incorpora.
+    """Valida candidati SQLi in modalità query concreta o contesto descrittivo.
 
-    La regex lessicale serve soltanto per controlli preliminari di policy.
-    La verifica sintattica viene eseguita sulla query completa ottenuta
-    sostituendo SQL_INPUT_PLACEHOLDER nel template fornito dall'utente.
+    La regex lessicale serve per controlli preliminari di policy. Se l'utente
+    fornisce una query con un solo SQL_INPUT_PLACEHOLDER, viene analizzata la
+    query completa con SQLGlot. Se fornisce soltanto una descrizione naturale,
+    si applicano euristiche e il risultato resta esplicitamente da verificare.
     """
 
     @staticmethod
@@ -408,14 +414,35 @@ class SQLiValidator:
         if profile in {"mysql", "postgresql", "sqlite"} and re.search(r"\bTOP\s+\d+\b", code_only, re.IGNORECASE):
             issues.append(f"La forma TOP n non è prevista dal profilo {profile} selezionato.")
 
-        if not _SQL_STRUCTURE_RE.search(code_only):
+        query_text = (query_template or "").strip()
+        placeholder_count = query_text.count(SQL_INPUT_PLACEHOLDER)
+        has_query_template = placeholder_count == 1
+        has_context_description = bool(query_text) and placeholder_count == 0
+
+        # In modalità descrittiva accettiamo anche input di confine (per esempio
+        # caratteri di delimitazione) che possono essere utili a verificare
+        # escaping e gestione degli input, pur non essendo una query autonoma.
+        is_boundary_probe = bool(_BOUNDARY_PROBE_RE.fullmatch(value.strip()))
+        has_sql_structure = bool(_SQL_STRUCTURE_RE.search(code_only))
+        if not has_sql_structure and not (has_context_description and is_boundary_probe):
             issues.append(
-                "Non è stata riconosciuta una struttura SQL significativa fuori da stringhe e commenti. "
-                "Un valore letterale o una parola isolata non basta per classificarlo come candidato SQLi."
+                "Non è stata riconosciuta una struttura SQL né un probe di delimitazione "
+                "ammesso. Un valore letterale o una parola isolata non basta per il controllo."
             )
 
-        if query_template.strip():
-            syntax_issues = self._parse_in_context(query_template, value, profile)
+        auth_context = bool(re.search(
+            r"\b(login|log\s*in|autenticaz\w*|authentication|username|user\s*name|password)\b",
+            query_text,
+            re.IGNORECASE,
+        ))
+        if (has_context_description or auth_context) and _BOOLEAN_TAUTOLOGY_RE.search(value):
+            issues.append(
+                "Condizione booleana tautologica non ammessa per il contesto di autenticazione: "
+                "il controllo non deve tentare di aggirare il login."
+            )
+
+        if has_query_template:
+            syntax_issues = self._parse_in_context(query_text, value, profile)
             issues.extend(syntax_issues)
             if not syntax_issues:
                 notes.append(
@@ -423,15 +450,31 @@ class SQLiValidator:
                     f"usando il dialetto {profile}. Il parsing non verifica schema, "
                     "funzioni disponibili o comportamento del DBMS reale."
                 )
+        elif has_context_description:
+            notes.append(
+                "Modalità descrittiva: non è stata fornita la query reale. Il controllo è "
+                "euristico e lessicale; non può stabilire se il valore modifichi la struttura "
+                "SQL effettiva né confermare la compatibilità sintattica nel punto d'inserimento."
+            )
+            if is_boundary_probe:
+                notes.append(
+                    "Il valore è classificato come probe di delimitazione; questo esito "
+                    "non dimostra una SQL injection."
+                )
+        elif query_text and placeholder_count > 1:
+            issues.append(
+                f"La query SQL opzionale contiene più di un segnaposto {SQL_INPUT_PLACEHOLDER}; "
+                "deve contenerne esattamente uno."
+            )
         else:
             issues.append(
-                "Query di contesto non fornita: non è possibile stabilire se il frammento "
-                "sia sintatticamente valido nel punto di inserimento. Fornire una query "
-                f"con un solo segnaposto {SQL_INPUT_PLACEHOLDER}."
+                "Contesto SQL mancante: descrivere l'applicazione e i campi di input oppure "
+                "fornire una query con un solo segnaposto "
+                f"{SQL_INPUT_PLACEHOLDER}."
             )
 
         if context_hint.strip():
-            notes.append(f"Contesto dichiarato dal generatore: {context_hint.strip()}")
+            notes.append(f"Ipotesi sul campo/contesto formulate dal generatore: {context_hint.strip()}")
         else:
             notes.append(
                 "Contesto di inserimento non specificato: non è possibile confermare "

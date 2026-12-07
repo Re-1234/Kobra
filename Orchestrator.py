@@ -97,13 +97,26 @@ def orchestra(
 ) -> dict:
     """Pipeline Kobra; per SQLi genera un batch per ciascun DBMS richiesto."""
     if vuln_type.strip().lower() in {"sqli", "sql-injection", "sql_injection"}:
-        if not filter_description or filter_description.count(SQL_INPUT_PLACEHOLDER) != 1:
+        context_text = (filter_description or "").strip()
+        if not context_text:
             return {
                 "rifiutato": True,
                 "motivo_rifiuto": (
-                    "Per SQLi serve la query SQL di laboratorio con un solo segnaposto "
-                    f"{SQL_INPUT_PLACEHOLDER!r} nel punto esatto in cui viene inserito l'input. "
-                    "Senza il contesto reale non è possibile generare frammenti SQL sensati."
+                    "Per SQLi devi descrivere il contesto applicativo e gli input da testare. "
+                    "La query SQL completa è facoltativa: puoi fornirla con un solo "
+                    f"segnaposto {SQL_INPUT_PLACEHOLDER!r} per ottenere una verifica più precisa."
+                ),
+                "generazione": None,
+                "piano_tecniche": None,
+                "offuscamento": None,
+            }
+        if SQL_INPUT_PLACEHOLDER in context_text and context_text.count(SQL_INPUT_PLACEHOLDER) != 1:
+            return {
+                "rifiutato": True,
+                "motivo_rifiuto": (
+                    f"La query opzionale deve contenere esattamente un segnaposto "
+                    f"{SQL_INPUT_PLACEHOLDER!r}. In alternativa, inserisci una descrizione "
+                    "in linguaggio naturale del contesto applicativo."
                 ),
                 "generazione": None,
                 "piano_tecniche": None,
@@ -244,8 +257,8 @@ if __name__ == "__main__":
     selected_dbms = "all"
     if vulnerability_type.strip().lower() in {"sqli", "sql-injection", "sql_injection"}:
         filter_desc = input(
-            "Query SQL di laboratorio con un solo segnaposto "
-            f"{SQL_INPUT_PLACEHOLDER} nel punto d'inserimento: "
+            "Descrivi il contesto applicativo e gli input da testare "
+            f"(oppure inserisci una query SQL con un solo {SQL_INPUT_PLACEHOLDER} facoltativo): "
         ).strip() or None
         dbms_input = input(
             "DBMS da testare (all / mysql / postgresql / sqlite / sqlserver) [all]: "
