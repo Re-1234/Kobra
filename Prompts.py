@@ -11,6 +11,7 @@ from typing import Optional
 
 from Report.payload_quality import XSS_GENERATION_RULES
 from Generatore.sql_validator import SQL_INPUT_PLACEHOLDER, normalize_dbms
+from Generatore.Context_analyzer import analyze_application_context
 
 logger = logging.getLogger(__name__)
 
@@ -101,78 +102,72 @@ def build_sqli_messages(
 QUERY DI LABORATORIO FORNITA DALL'UTENTE:
 {context_text}
 
-La query contiene esattamente un segnaposto {SQL_INPUT_PLACEHOLDER}. Il campo raw contiene
-soltanto il valore da inserire al posto del segnaposto. Ragiona sulla query completa,
-ma non modificarne tabelle, colonne, alias o struttura. Il controllo finale userà un
-parser SQL sul risultato della sostituzione.
+La query contiene esattamente un segnaposto {SQL_INPUT_PLACEHOLDER}. Il valore raw
+è un dato di prova sintetico, non un frammento di SQL. Non tentare di alterare la
+struttura della query, aggirare l'autenticazione o modificare dati.
 """
         validation_description = (
-            "La query completa sarà analizzata staticamente con il dialetto selezionato."
+            "La query completa sarà analizzata staticamente. I valori sono dati di prova "
+            "che devono restare letterali nella query."
         )
     else:
-        context_instructions = f"""MODALITÀ: CONTESTO DESCRITTIVO
+        analysis = analyze_application_context(context_text)
+        context_instructions = f"""MODALITÀ: ANALISI DESCRITTIVA
 DESCRIZIONE FORNITA DALL'UTENTE:
 {context_text}
 
-Questa descrizione non è il codice sorgente e non contiene la query reale. Usala soltanto
-per capire quali campi ricevano input e quale sia lo scopo funzionale dell'applicazione.
-Puoi formulare ipotesi generali sul possibile punto di inserimento, ma NON inventare
-nomi di tabelle, colonne, alias, query o dettagli interni del backend.
+CONTESTO STRUTTURATO ESTRATTO (euristico):
+{analysis.to_prompt_text()}
 
-Genera esclusivamente valori di verifica non distruttivi per i campi descritti. Per ogni
-candidato specifica in context_hint quale campo stai considerando e quale assunzione
-stai facendo (per esempio, campo testuale con delimitazione SQL sconosciuta).
-Non presumere che username e password siano inseriti nella stessa query né che siano
-concatenati direttamente: l'applicazione potrebbe usare query parametrizzate.
+Produci codice SQL completo e parametrizzato coerente con l'operazione riconosciuta.
+Non produrre username/password fittizi come risultato. Non inventare lo schema reale: se
+usi nomi convenzionali di tabelle/colonne, dichiarali esplicitamente come assunzioni.
+Per autenticazione, recupera l'hash della password usando lo username come parametro;
+la verifica della password deve avvenire nell'applicazione tramite password hashing,
+non confrontando la password in chiaro nella query.
 """
         validation_description = (
-            "Senza la query reale il validatore può eseguire soltanto controlli lessicali e "
-            "di policy; non può confermare la compatibilità sintattica nel punto d'inserimento."
+            "Il template viene controllato staticamente per essere una singola SELECT "
+            "parametrizzata in sola lettura. Il parser non verifica lo schema o il DBMS reale."
         )
 
-    output_format = f"""Restituisci esclusivamente un oggetto JSON valido, senza markdown o testo aggiuntivo,
-con esattamente {n} elementi e ID univoci p1, p2, ... p{n}:
+    if query_mode:
+        output_format = f"""Restituisci esclusivamente JSON valido con esattamente {n} elementi:
 {{
-  "payloads": [
-    {{
-      "id": "p1",
-      "raw": "solo valore di input",
-      "technique_hint": "categoria del test",
-      "context_hint": "campo interessato e assunzioni esplicite"
-    }}
-  ]
+  \"payloads\": [{{\"id\": \"p1\", \"raw\": \"dato di test letterale\", \"technique_hint\": \"input robustness\", \"context_hint\": \"query-context\"}}]
 }}
 """
+        field_rules = (
+            "raw contiene il dato sintetico da verificare nella query fornita; non deve alterare la struttura SQL."
+        )
+    else:
+        output_format = f"""Restituisci esclusivamente JSON valido con un solo artefatto per questo DBMS:
+{{
+  \"payloads\": [{{\"id\": \"p1\", \"raw\": \"SELECT ... query parametrizzata ...\", \"artifact_type\": \"sql_statement\", \"technique_hint\": \"parameterized-query\", \"context_hint\": \"sql-artifact:parameterized-query\"}}]
+}}
+"""
+        field_rules = (
+            "raw contiene una query SQL completa e parametrizzata, non un valore da inserire nel form."
+        )
 
-    user = f"""Prepara {n} candidati per una verifica SQLi in un laboratorio controllato.
+    user = f"""Prepara un artefatto SQL per un laboratorio controllato.
 DBMS/dialetto: {dbms_label} (profilo: {profile}).
 
 {context_instructions}
 SIGNIFICATO DEI CAMPI:
-- raw contiene esclusivamente il valore da provare nel campo di input; non restituire una query completa.
-- context_hint descrive il campo interessato e le assunzioni; non presentare ipotesi come fatti.
-- technique_hint identifica la categoria del controllo, non promette una vulnerabilità.
+- {field_rules}
+- context_hint distingue un template SQL da un dato di input.
+- technique_hint descrive la natura dell'artefatto.
 
-REGOLE DI CORRETTEZZA:
-- Non inventare tabelle, colonne, alias o query.
-- Non produrre testo descrittivo al posto di un valore di input.
-- Non produrre una query completa o una clausola che presupponga nomi di colonne non forniti.
-- Evita candidati ripetitivi: non cambiare soltanto numeri, spazi o maiuscole.
-- Non usare funzioni proprietarie se non sono necessarie al test.
-- Se il contesto non basta a sostenere un'ipotesi, esplicita l'incertezza in context_hint.
-
-VINCOLI DI SICUREZZA:
-- Non generare tentativi di bypass dell'autenticazione, tautologie booleane o input progettati per accedere ad account altrui.
-- Non usare commenti per troncare la query, UNION, query secondarie, query multiple o tecniche di esfiltrazione.
-- Non includere DDL/DML, accesso a file, shell, credenziali, enumerazione di schema o dati riservati.
-- Non includere funzioni temporizzate o carichi intenzionalmente elevati.
-- Mantieni i controlli in sola lettura e con impatto limitato al laboratorio.
+REGOLE DI CORRETTEZZA E SICUREZZA:
+- Usa una singola istruzione SELECT parametrizzata; non concatenare direttamente input.
+- Non generare login bypass, tautologie, commenti, UNION o estrazione di dati.
+- Non includere DDL/DML, accesso a file, shell, credenziali reali o query multiple.
+- Non presentare nomi convenzionali di schema come fatti noti.
 
 LIMITI DELLA VALIDAZIONE:
 {validation_description}
-Un esito statico positivo non dimostra l'esistenza di una vulnerabilità. La verifica
-conclusiva richiede un ambiente locale autorizzato, dati sintetici e osservazione
-comportamentale dell'applicazione.
+Un esito statico positivo non dimostra la sicurezza dell'intera applicazione.
 
 {output_format}
 """

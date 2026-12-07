@@ -783,6 +783,7 @@ class ObfuscatorAgent:
                     technique_hint=payload.technique_hint,
                     dbms=payload.dbms,
                     context_hint=payload.context_hint,
+                    artifact_type=getattr(payload, "artifact_type", "input_value"),
                 )
                 single_result = GenerationResult(
                     vuln_type=vuln_type,

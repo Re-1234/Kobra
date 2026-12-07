@@ -41,6 +41,7 @@ from Generatore.payload_validator import (
     assess_xss_payload,
 )
 
+
 __all__ = ["XSS_GENERATION_RULES", "PayloadAssessment", "assess_xss_payload"]
 
 

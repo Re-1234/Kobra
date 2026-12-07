@@ -20,6 +20,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from Generatore.Context_analyzer import is_safe_input_test_value
+
 DBMS_PROFILES: tuple[str, ...] = ("mysql", "postgresql", "sqlite", "sqlserver")
 SQL_INPUT_PLACEHOLDER = "__KOBRA_INPUT__"
 _SQLGLOT_DIALECTS = {
@@ -274,6 +276,8 @@ class SQLiValidator:
         query_template: str,
         value: str,
         profile: str,
+        *,
+        require_structure_change: bool = True,
     ) -> list[str]:
         """Controlla che la query risultante sia analizzabile nel dialetto scelto.
 
@@ -335,7 +339,7 @@ class SQLiValidator:
                     "La query risultante non è una query SELECT. Per questi test "
                     "sono ammesse soltanto verifiche in sola lettura."
                 )
-            elif _ast_shape(baseline[0]) == _ast_shape(parsed[0]):
+            elif require_structure_change and _ast_shape(baseline[0]) == _ast_shape(parsed[0]):
                 issues.append(
                     "L'input rimane un semplice valore letterale nella query: "
                     "non modifica la struttura SQL nel punto di inserimento e "
@@ -349,6 +353,49 @@ class SQLiValidator:
                 f"Sintassi non analizzabile nel dialetto {profile}: {detail}"
             )
 
+        return issues
+
+    @staticmethod
+    def _validate_sql_artifact(value: str, profile: str) -> list[str]:
+        """Controlli conservativi su una query parametrizzata completa in sola lettura."""
+        issues: list[str] = []
+        statement = value.strip()
+        if statement.endswith(";"):
+            statement = statement[:-1].rstrip()
+        if ";" in statement:
+            issues.append("È ammessa una sola istruzione SQL, senza query multiple.")
+        if re.search(r"--|/\*|\*/|#", statement):
+            issues.append("I commenti SQL non sono ammessi nei template generati.")
+        if not re.match(r"(?is)^SELECT\b", statement):
+            issues.append("Il template deve essere una singola query SELECT in sola lettura.")
+        if not re.search(r"(?is)\bFROM\s+[A-Za-z_][A-Za-z0-9_]*", statement):
+            issues.append("La query deve contenere una clausola FROM con un identificatore di tabella.")
+        if not re.search(r"(?is)\bWHERE\b", statement):
+            issues.append("La query deve contenere una clausola WHERE per il parametro di ricerca.")
+
+        marker_patterns = {
+            "mysql": r"\?",
+            "postgresql": r"\$[1-9][0-9]*",
+            "sqlite": r"\?[1-9][0-9]*|\?",
+            "sqlserver": r"@[A-Za-z_][A-Za-z0-9_]*",
+        }
+        if not re.search(marker_patterns[profile], statement):
+            issues.append(
+                f"Manca un parametro bind compatibile con {profile}; "
+                "non interpolare direttamente i valori nella stringa SQL."
+            )
+
+        forbidden = _FORBIDDEN_STATEMENT_RE.search(statement)
+        if forbidden:
+            issues.append(f"Istruzione non ammessa nel template: {forbidden.group(0)!r}.")
+        high_risk = _COMMON_HIGH_RISK_RE.search(statement)
+        if high_risk:
+            issues.append(f"Costrutto ad alto rischio non ammesso: {high_risk.group(0)!r}.")
+
+        if profile == "sqlserver" and re.search(r"\bLIMIT\b", statement, re.I):
+            issues.append("LIMIT non è sintassi T-SQL.")
+        if profile != "sqlserver" and re.search(r"\bTOP\s+\d+\b", statement, re.I):
+            issues.append(f"TOP n non è previsto nel profilo {profile}.")
         return issues
 
     def validate_payload(
@@ -369,6 +416,25 @@ class SQLiValidator:
             return SQLiAssessment(payload_id, profile, "NON PLAUSIBILE", False, ["Payload vuoto o non testuale."])
         if len(value) > 4096:
             issues.append("Payload eccessivamente lungo per il controllo preliminare (oltre 4096 caratteri).")
+
+        if context_hint.strip().casefold().startswith("sql-artifact:"):
+            artifact_issues = self._validate_sql_artifact(value, profile)
+            notes = [
+                "Artefatto SQL completo parametrizzato: non è un input da inserire in un campo e non è un payload SQLi.",
+                "La query usa un parametro bind; il valore deve essere passato separatamente tramite il driver.",
+                "Schema illustrativo: verificare nomi di tabella/colonne e placeholder con lo schema e il driver reali.",
+            ]
+            return SQLiAssessment(
+                payload_id, profile,
+                "TEMPLATE SQL PARAMETRIZZATO" if not artifact_issues else "NON PLAUSIBILE",
+                not artifact_issues, artifact_issues, notes,
+            )
+
+        query_text = (query_template or "").strip()
+        placeholder_count = query_text.count(SQL_INPUT_PLACEHOLDER)
+        has_query_template = placeholder_count == 1
+        has_context_description = bool(query_text) and placeholder_count == 0
+        safe_input_mode = context_hint.strip().casefold().startswith("safe-input:")
 
         code_only, lexical_notes = _SQLMasker(profile).mask(value)
         if re.search(r"\bNULL\s*\(\s*\)", code_only, re.IGNORECASE):
@@ -414,20 +480,27 @@ class SQLiValidator:
         if profile in {"mysql", "postgresql", "sqlite"} and re.search(r"\bTOP\s+\d+\b", code_only, re.IGNORECASE):
             issues.append(f"La forma TOP n non è prevista dal profilo {profile} selezionato.")
 
-        query_text = (query_template or "").strip()
-        placeholder_count = query_text.count(SQL_INPUT_PLACEHOLDER)
-        has_query_template = placeholder_count == 1
-        has_context_description = bool(query_text) and placeholder_count == 0
-
-        # In modalità descrittiva accettiamo anche input di confine (per esempio
-        # caratteri di delimitazione) che possono essere utili a verificare
-        # escaping e gestione degli input, pur non essendo una query autonoma.
+        # Modalità descrittiva: i candidati sono dati sintetici, non frammenti SQL.
+        # I valori devono sembrare input ordinari e non contenere sintassi attiva.
         is_boundary_probe = bool(_BOUNDARY_PROBE_RE.fullmatch(value.strip()))
         has_sql_structure = bool(_SQL_STRUCTURE_RE.search(code_only))
-        if not has_sql_structure and not (has_context_description and is_boundary_probe):
+        if safe_input_mode:
+            if not is_safe_input_test_value(value):
+                issues.append(
+                    "Il valore non rispetta il profilo safe-input: usa un dato sintetico "
+                    "ordinario, senza operatori, commenti, parentesi o clausole SQL."
+                )
+            else:
+                notes.append(
+                    "Dato sintetico di robustezza dell'input. Non è un payload SQLi e "
+                    "non dimostra una vulnerabilità; serve a verificare che il campo "
+                    "venga trattato come dato letterale."
+                )
+        elif not has_sql_structure:
             issues.append(
-                "Non è stata riconosciuta una struttura SQL né un probe di delimitazione "
-                "ammesso. Un valore letterale o una parola isolata non basta per il controllo."
+                "Non è stata riconosciuta una struttura SQL significativa. In modalità "
+                "descrittiva usa il profilo safe-input per dati ordinari; per verifiche "
+                "sintattiche serve una query di laboratorio concreta."
             )
 
         auth_context = bool(re.search(
@@ -441,7 +514,24 @@ class SQLiValidator:
                 "il controllo non deve tentare di aggirare il login."
             )
 
-        if has_query_template:
+        if safe_input_mode and has_query_template:
+            syntax_issues = self._parse_in_context(
+                query_text, value, profile, require_structure_change=False
+            )
+            issues.extend(syntax_issues)
+            if not syntax_issues:
+                notes.append(
+                    "La query completa è stata analizzata staticamente con SQLGlot "
+                    f"usando {profile}; il dato è rimasto un letterale nella query. "
+                    "Questo verifica la compatibilità sintattica del dato, non prova "
+                    "né esclude da solo una vulnerabilità applicativa."
+                )
+        elif safe_input_mode:
+            notes.append(
+                "Validazione descrittiva: la query reale non è stata fornita. Il controllo "
+                "ha verificato soltanto che il dato sintetico non contenga sintassi SQL attiva."
+            )
+        elif has_query_template:
             syntax_issues = self._parse_in_context(query_text, value, profile)
             issues.extend(syntax_issues)
             if not syntax_issues:

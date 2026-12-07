@@ -15,6 +15,8 @@ class PayloadCandidate:
     technique_hint: str = ""
     dbms: str = "unknown"
     context_hint: str = ""
+    # input_value = normale stringa di test; sql_statement = codice SQL completo.
+    artifact_type: str = "input_value"
 
 
 @dataclass

@@ -281,7 +281,8 @@ if __name__ == "__main__":
     else:
         generation = result["generazione"]
         obfuscation = result["offuscamento"]
-        print(f"\nPayload generati: {len(generation.payloads)}")
+        generated_label = "Codici SQL generati" if vulnerability_type.strip().lower() in {"sqli", "sql-injection", "sql_injection"} and any(getattr(p, "artifact_type", "") == "sql_statement" for p in generation.payloads) else "Payload generati"
+        print(f"\n{generated_label}: {len(generation.payloads)}")
         if generation.dbms_errors:
             print("Profili DBMS non generati:")
             for profile, reason in generation.dbms_errors.items():

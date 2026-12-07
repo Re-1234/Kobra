@@ -27,7 +27,9 @@ import requests
 
 from Models import PayloadCandidate, GenerationResult
 from Generatore.payload_validator import PayloadValidator, XSS_GENERATION_RULES
-from Generatore.sql_validator import DBMS_PROFILES, SQLiValidator, normalize_dbms
+from Generatore.sql_validator import DBMS_PROFILES, SQLiValidator, normalize_dbms, SQL_INPUT_PLACEHOLDER
+from Generatore.Context_analyzer import analyze_application_context
+from Generatore.sql_artifact_generator import build_parameterized_auth_query
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +129,14 @@ class GeneratorAgent:
         selected_dbms = normalize_dbms(dbms)
         if selected_dbms == "unknown":
             raise ValueError("Per SQLi selezionare MySQL, PostgreSQL, SQLite, SQL Server oppure all.")
+
+        # In modalità descrittiva il risultato richiesto è codice SQL completo,
+        # non valori ordinari da inserire nei campi username/password.
+        if SQL_INPUT_PLACEHOLDER not in context_text:
+            return self._generate_descriptive_sql_artifacts(
+                vuln_type=vuln_type, context_description=context_text, dbms=selected_dbms
+            )
+
         profiles = DBMS_PROFILES if selected_dbms == "all" else (selected_dbms,)
         successful_batches: list[GenerationResult] = []
         generation_errors: dict[str, str] = {}
@@ -206,6 +216,69 @@ class GeneratorAgent:
             len(generation_errors),
         )
         return combined
+
+    def _generate_descriptive_sql_artifacts(
+        self, *, vuln_type: str, context_description: str, dbms: str
+    ) -> GenerationResult:
+        """Genera template SQL parametrizzati partendo dal contesto descritto.
+
+        La descrizione non consente di ricostruire la query reale. Per questo
+        metodo produce un template sicuro e dichiaratamente illustrativo; la
+        pipeline successiva resta quella comune a Kobra.
+        """
+        analysis = analyze_application_context(context_description)
+        profiles = DBMS_PROFILES if dbms == "all" else (dbms,)
+        candidates: list[PayloadCandidate] = []
+        candidate_errors: dict[str, str] = {}
+        dbms_errors: dict[str, str] = {}
+        raw_outputs: list[str] = []
+
+        for profile in profiles:
+            candidate_id = f"{profile}_p1"
+            try:
+                artifact = build_parameterized_auth_query(analysis, profile)
+                assessment = self.sqli_validator.validate_payload(
+                    payload_id=candidate_id,
+                    value=artifact.sql,
+                    dbms=profile,
+                    context_hint="sql-artifact:parameterized-auth-query",
+                )
+                if not assessment.accepted:
+                    raise ValueError(" | ".join(assessment.issues))
+
+                candidate = PayloadCandidate(
+                    id=f"{profile}_p1",
+                    raw=artifact.sql,
+                    technique_hint="",
+                    dbms=profile,
+                    context_hint="sql-artifact:parameterized-auth-query",
+                    artifact_type="sql_statement",
+                )
+                candidates.append(candidate)
+                raw_outputs.append(
+                    f"--- {profile.upper()} ---\n{artifact.sql}\n"
+                    + "\n".join(f"ASSUNZIONE: {item}" for item in artifact.assumptions)
+                )
+                logger.info("Template SQL parametrizzato generato per DBMS=%s", profile)
+            except (ValueError, TypeError) as exc:
+                dbms_errors[profile] = str(exc)
+                candidate_errors[candidate_id] = str(exc)
+                logger.warning("Template SQL non generato per DBMS=%s: %s", profile, exc)
+
+        # La modalità descrittiva genera un template per DBMS. Non si forza n=5
+        # perché cinque query ipotetiche sullo stesso schema sconosciuto sarebbero
+        # variazioni arbitrarie, non risultati di qualità.
+        return GenerationResult(
+            vuln_type=vuln_type,
+            context=context_description,
+            payloads=candidates,
+            model=f"{self.config.model} + SQLTemplateBuilder",
+            temperature=self.config.temperature,
+            raw_model_output="\n\n".join(raw_outputs),
+            dbms=dbms,
+            dbms_errors=dbms_errors,
+            candidate_errors=candidate_errors,
+        )
 
     def _generate_single(
         self,
@@ -690,18 +763,15 @@ class GeneratorAgent:
 
         if has_query_template:
             context_rules = (
-                "È stata fornita una query concreta con segnaposto. Usa esclusivamente quella query; "
-                "non cambiarne tabelle, colonne, alias o struttura. Il valore raw deve essere "
-                "analizzato sostituendolo al segnaposto."
+                "È stata fornita una query concreta con segnaposto. Il valore da restituire "
+                "deve restare un dato sintetico letterale che non cambi la struttura della query. "
+                "Non cambiare tabelle, colonne, alias o struttura."
             )
         else:
             context_rules = (
                 "È stata fornita soltanto una descrizione in linguaggio naturale, non la query reale. "
-                "Usala come ipotesi sul tipo di applicazione e sui campi di input, senza inventare "
-                "tabelle, colonne, nomi di funzioni o una query effettivamente usata dal backend. "
-                "Restituisci un singolo valore di test adatto al campo indicato e non dichiarare "
-                "che sia compatibile con una query non conosciuta. Se la correzione richiederebbe "
-                "di indovinare il contesto, mantieni il candidato non valido."
+                "Usala come ipotesi sui campi di input senza inventare tabelle, colonne o query. "
+                "Restituisci un normale dato sintetico per il campo indicato, non un frammento SQL."
             )
 
         user_prompt = f"""CONTESTO ORIGINALE E REGOLE DEL PROFILO:
@@ -722,8 +792,9 @@ ERRORI RILEVATI DAL VALIDATORE:
 
 ISTRUZIONI:
 - {context_rules}
-- Il campo raw deve contenere esclusivamente un valore di input, non una query completa.
-- Non produrre login bypass, tautologie booleane, troncamento tramite commenti, UNION,
+- Il campo raw deve contenere un dato sintetico ordinario (ad esempio un username fittizio, un nome con apostrofo interno o una stringa Unicode), non una query o un frammento SQL.
+- context_hint deve iniziare con "safe-input:" e specificare il campo (ad esempio safe-input:username o safe-input:password).
+- Non produrre login bypass, tautologie booleane, operatori SQL, troncamento tramite commenti, UNION,
   query multiple, lettura/esfiltrazione di dati o operazioni che modificano dati/schema.
 - Non accedere a file, credenziali, shell o funzioni amministrative.
 - Mantieni lo stesso ID e conserva technique_hint quando ancora valido.
@@ -946,11 +1017,13 @@ XSS nel normale contesto indicato. Non inventare una soluzione se non riesci a c
                 raw_value = item
                 technique_hint = ""
                 context_hint = ""
+                artifact_type = "input_value"
             elif isinstance(item, dict) and "raw" in item:
                 payload_id = str(item.get("id", f"p{index + 1}")).strip()
                 raw_value = item.get("raw")
                 technique_hint = item.get("technique_hint", "")
                 context_hint = item.get("context_hint", "")
+                artifact_type = item.get("artifact_type", "input_value")
             else:
                 raise ValueError(
                     f"Formato payload non riconosciuto all'indice {index}: {item!r}"
@@ -977,6 +1050,7 @@ XSS nel normale contesto indicato. Non inventare una soluzione se non riesci a c
                     technique_hint=technique_hint,
                     dbms=dbms,
                     context_hint=context_hint,
+                    artifact_type=str(artifact_type or "input_value"),
                 )
             )
 
