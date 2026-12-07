@@ -1,10 +1,10 @@
 """Validazione statica preliminare di candidati SQLi per più dialetti.
 
-Il validatore non esegue query e non dimostra che un input produca una SQL
-Injection nell'applicazione bersaglio. Senza conoscere la query che incorpora
-l'input, quote e delimitatori possono essere intenzionalmente aperti o chiusi
-nel contesto esterno: per questo non viene richiesto che il frammento raw sia
-una query autonoma o abbia virgolette bilanciate da solo.
+Il validatore non esegue query e non dimostra una vulnerabilità nell'applicazione.
+Richiede la query di laboratorio con un singolo segnaposto __KOBRA_INPUT__.
+Il frammento raw viene sostituito nel template e la query completa viene analizzata
+nel dialetto selezionato. In questo modo è possibile distinguere una semplice
+stringa/valore da un input che modifica la struttura sintattica della query.
 
 I controlli sono conservativi e orientati a:
 - rifiutare input vuoti o privi di struttura SQL riconoscibile;
@@ -13,25 +13,22 @@ I controlli sono conservativi e orientati a:
 - individuare duplicati all'interno dello stesso profilo DBMS.
 
 La compatibilità effettiva richiede la query e il DBMS reali.
-
-NOTA SU "BREAKOUT" (payload che iniziano con un apice): un frammento come
-"1' OR '1'='1" è il classico payload SQLi, pensato per essere sostituito in
-un contesto gia' tra apici (es. WHERE x = 'INPUT'). Il primo apice nel
-frammento, in quel contesto, CHIUDE la stringa del template esterno, non ne
-apre una nuova. Un masker che assume sempre "il primo apice apre" interpreta
-male questi payload, mascherando parole chiave come OR dentro quella che
-crede essere una stringa innocua. Per questo _assess_structure prova due
-letture (apertura normale e chiusura-breakout) e accetta se almeno una delle
-due mostra struttura SQL valida.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable
 
 DBMS_PROFILES: tuple[str, ...] = ("mysql", "postgresql", "sqlite", "sqlserver")
+SQL_INPUT_PLACEHOLDER = "__KOBRA_INPUT__"
+_SQLGLOT_DIALECTS = {
+    "mysql": "mysql",
+    "postgresql": "postgres",
+    "sqlite": "sqlite",
+    "sqlserver": "tsql",
+}
 DBMS_ALIASES = {
     "all": "all",
     "unknown": "unknown",
@@ -54,13 +51,12 @@ _FORBIDDEN_STATEMENT_RE = re.compile(
     r"\b(drop|delete|truncate|alter|insert|update|create|replace|merge|grant|revoke)\b",
     re.IGNORECASE,
 )
-# Primitive che possono leggere file, invocare comandi o eseguire codice a
-# livello di sistema operativo. NOTA: "union" NON appartiene a questa lista:
-# UNION-based è una tecnica SQLi classica e legittima (il progetto la richiede
-# esplicitamente al Generatore), non una primitiva di accesso a file/OS.
+# Primitive che possono leggere file, invocare comandi o provocare carichi
+# intenzionalmente elevati. Il controllo viene eseguito sul codice SQL
+# esterno a stringhe e commenti, non sul testo letterale.
 _COMMON_HIGH_RISK_RE = re.compile(
     r"\b(exec|execute|load_file|into\s+outfile|into\s+dumpfile|xp_cmdshell|"
-    r"openrowset|opendatasource|bulk\s+insert|load_extension|readfile|writefile)\b",
+    r"openrowset|opendatasource|bulk\s+insert|load_extension|readfile|writefile|union)\b",
     re.IGNORECASE,
 )
 _DIALECT_HIGH_RISK = {
@@ -78,45 +74,20 @@ _SQL_STRUCTURE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_QUOTE_CHARS = ("'", '"', "`")
-
 
 class _SQLMasker:
-    """Maschera letterali e commenti senza pretendere di parsare una query.
-
-    Puo' operare in due modalita', controllate da `assume_closing_quote`:
-    - None (default): il primo apice incontrato APRE una nuova stringa
-      (interpretazione "naive", corretta per frammenti autosufficienti);
-    - un carattere di apice: il masker parte gia' "dentro" una stringa con
-      quel delimitatore, quindi il primo apice incontrato la CHIUDE invece
-      di aprirne una nuova (interpretazione "breakout", corretta per i
-      classici payload pensati per essere sostituiti in un contesto gia'
-      tra apici, es. "1' OR '1'='1" dentro WHERE x = 'INPUT').
-    """
+    """Maschera letterali e commenti senza pretendere di parsare una query."""
 
     def __init__(self, dbms: str) -> None:
         self.dbms = dbms
 
-    def mask(
-        self,
-        source: str,
-        assume_closing_quote: Optional[str] = None,
-    ) -> tuple[str, list[str]]:
+    def mask(self, source: str) -> tuple[str, list[str]]:
         out: list[str] = []
         notes: list[str] = []
         i = 0
         n = len(source)
-
-        if assume_closing_quote:
-            state = {
-                "'": "single_quote",
-                '"': "double_quote",
-                "`": "backtick",
-            }[assume_closing_quote]
-            quote_char = assume_closing_quote
-        else:
-            state = "code"
-            quote_char = ""
+        state = "code"
+        quote_char = ""
 
         while i < n:
             ch = source[i]
@@ -212,7 +183,7 @@ class _SQLMasker:
                 else:
                     i += 1
 
-        if state != "code" and not assume_closing_quote:
+        if state != "code":
             # Un frammento isolato può aprire/chiudere una stringa nel contesto
             # che lo contiene: non è possibile classificarlo come errore senza
             # la query effettiva. Si registra soltanto una nota.
@@ -232,32 +203,6 @@ def normalize_dbms(value: str | None) -> str:
             "all, unknown, mysql, postgresql, sqlite, sqlserver."
         )
     return normalized
-
-
-def _assess_structure(masker: _SQLMasker, value: str) -> tuple[str, list[str], bool]:
-    """Prova entrambe le interpretazioni (apertura normale / chiusura-breakout)
-    e restituisce il codice mascherato da usare per i controlli successivi,
-    le note raccolte, e se è stata riconosciuta struttura SQL significativa.
-
-    Si prova prima la lettura naive (il frammento è autosufficiente). Solo se
-    quella non trova struttura E il frammento contiene un apice, si prova la
-    lettura "breakout" (il primo apice chiude una stringa già aperta dal
-    contesto esterno), usando come delimitatore il primo apice presente nel
-    frammento. Si usa la prima lettura che trova struttura; se nessuna delle
-    due la trova, si restituisce comunque la lettura naive (per dare un
-    feedback coerente con essa nei messaggi di errore).
-    """
-    code_naive, notes_naive = masker.mask(value)
-    if _SQL_STRUCTURE_RE.search(code_naive):
-        return code_naive, notes_naive, True
-
-    first_quote = next((c for c in value if c in _QUOTE_CHARS), None)
-    if first_quote is not None:
-        code_breakout, notes_breakout = masker.mask(value, assume_closing_quote=first_quote)
-        if _SQL_STRUCTURE_RE.search(code_breakout):
-            return code_breakout, notes_breakout, True
-
-    return code_naive, notes_naive, False
 
 
 @dataclass(slots=True)
@@ -291,8 +236,114 @@ class SQLiBatchValidationResult:
         )
 
 
+def _ast_shape(node: Any) -> Any:
+    """Forma l'AST ignorando i valori letterali ma conservando operatori e identificatori."""
+    if hasattr(node, "key") and hasattr(node, "args") and isinstance(node.args, dict):
+        key = str(node.key)
+        normalized_args = []
+        for name, value in node.args.items():
+            if name in {"comments", "line", "col", "start", "end"}:
+                continue
+            if key == "literal" and name == "this":
+                continue
+            normalized_args.append((name, _ast_shape(value)))
+        return (key, tuple(normalized_args))
+    if isinstance(node, (list, tuple)):
+        return tuple(_ast_shape(item) for item in node)
+    if isinstance(node, dict):
+        return tuple(sorted((str(key), _ast_shape(value)) for key, value in node.items()))
+    return node
+
+
 class SQLiValidator:
-    """Valida preliminarmente frammenti SQL per il DBMS indicato."""
+    """Valida frammenti SQL nel contesto della query che li incorpora.
+
+    La regex lessicale serve soltanto per controlli preliminari di policy.
+    La verifica sintattica viene eseguita sulla query completa ottenuta
+    sostituendo SQL_INPUT_PLACEHOLDER nel template fornito dall'utente.
+    """
+
+    @staticmethod
+    def _parse_in_context(
+        query_template: str,
+        value: str,
+        profile: str,
+    ) -> list[str]:
+        """Controlla che la query risultante sia analizzabile nel dialetto scelto.
+
+        SQLGlot è un parser statico e deliberatamente permissivo: un parse
+        riuscito non prova che il DBMS reale accetti la query o che esista lo
+        schema referenziato. Qui viene usato come filtro di sintassi, non come
+        sostituto del motore DBMS.
+        """
+        issues: list[str] = []
+        if query_template.count(SQL_INPUT_PLACEHOLDER) != 1:
+            return [
+                "Contesto SQL mancante o ambiguo: fornire una query di laboratorio "
+                f"con un solo segnaposto {SQL_INPUT_PLACEHOLDER!r} nel punto di inserimento."
+            ]
+
+        dialect = _SQLGLOT_DIALECTS.get(profile)
+        if not dialect:
+            return [
+                f"Dialetto SQL non determinabile per il profilo {profile!r}: "
+                "specificare uno dei quattro DBMS supportati."
+            ]
+
+        full_query = query_template.replace(SQL_INPUT_PLACEHOLDER, value)
+        baseline_query = query_template.replace(SQL_INPUT_PLACEHOLDER, "1")
+
+        try:
+            from sqlglot import parse
+            from sqlglot.errors import ErrorLevel
+        except ImportError:
+            return [
+                "Parser SQLGlot non installato: eseguire 'pip install sqlglot' "
+                "per abilitare il controllo sintattico nel contesto completo."
+            ]
+
+        try:
+            baseline = parse(
+                baseline_query,
+                read=dialect,
+                error_level=ErrorLevel.RAISE,
+            )
+            if len(baseline) != 1 or baseline[0] is None:
+                return [
+                    "La query modello con il segnaposto sostituito da un valore neutro "
+                    "non forma una singola istruzione SQL analizzabile. Correggere il template."
+                ]
+
+            parsed = parse(
+                full_query,
+                read=dialect,
+                error_level=ErrorLevel.RAISE,
+            )
+            if len(parsed) != 1 or parsed[0] is None:
+                issues.append(
+                    "La query completa ottenuta sostituendo l'input non forma "
+                    "esattamente una singola istruzione SQL."
+                )
+            elif getattr(parsed[0], "key", "") not in {"select", "union"}:
+                issues.append(
+                    "La query risultante non è una query SELECT. Per questi test "
+                    "sono ammesse soltanto verifiche in sola lettura."
+                )
+            elif _ast_shape(baseline[0]) == _ast_shape(parsed[0]):
+                issues.append(
+                    "L'input rimane un semplice valore letterale nella query: "
+                    "non modifica la struttura SQL nel punto di inserimento e "
+                    "non costituisce un candidato SQLi strutturalmente significativo."
+                )
+        except Exception as exc:
+            # Non si espone una stack trace del parser nel report, ma si mantiene
+            # un dettaglio utile per il ciclo di riparazione.
+            detail = str(exc).splitlines()[0][:240] or exc.__class__.__name__
+            issues.append(
+                f"Sintassi non analizzabile nel dialetto {profile}: {detail}"
+            )
+
+        return issues
 
     def validate_payload(
         self,
@@ -300,6 +351,7 @@ class SQLiValidator:
         value: str,
         dbms: str = "unknown",
         context_hint: str = "",
+        query_template: str = "",
     ) -> SQLiAssessment:
         profile = normalize_dbms(dbms)
         if profile == "all":
@@ -312,9 +364,11 @@ class SQLiValidator:
         if len(value) > 4096:
             issues.append("Payload eccessivamente lungo per il controllo preliminare (oltre 4096 caratteri).")
 
-        masker = _SQLMasker(profile)
-        code_only, lexical_notes = _assess_structure(masker, value)[:2]
-        has_structure = _assess_structure(masker, value)[2]
+        code_only, lexical_notes = _SQLMasker(profile).mask(value)
+        if re.search(r"\bNULL\s*\(\s*\)", code_only, re.IGNORECASE):
+            issues.append(
+                "NULL è un letterale SQL, non una funzione: la forma NULL() non è valida."
+            )
         for lexical_note in lexical_notes:
             if lexical_note.startswith("Il backtick non è un delimitatore"):
                 issues.append(lexical_note)
@@ -340,6 +394,11 @@ class SQLiValidator:
 
         if ";" in code_only:
             issues.append("Il frammento contiene un separatore di istruzioni ';': le query multiple non sono ammesse.")
+        if re.search(r"--|/\*|\*/|#", value):
+            issues.append(
+                "I commenti SQL non sono ammessi nei candidati di questo profilo di test: "
+                "non usare --, # o /* */."
+            )
 
         if profile != "mysql" and re.search(r"(?m)(?:^|\s)#", code_only):
             issues.append(f"Il commento con '#' non è compatibile con il profilo {profile}.")
@@ -349,12 +408,26 @@ class SQLiValidator:
         if profile in {"mysql", "postgresql", "sqlite"} and re.search(r"\bTOP\s+\d+\b", code_only, re.IGNORECASE):
             issues.append(f"La forma TOP n non è prevista dal profilo {profile} selezionato.")
 
-        if not has_structure:
+        if not _SQL_STRUCTURE_RE.search(code_only):
             issues.append(
-                "Non è stata riconosciuta una struttura SQL significativa, né assumendo che il "
-                "frammento sia autosufficiente né assumendo che il primo apice chiuda una stringa "
-                "aperta dal contesto esterno (il classico caso di 'quote breakout'). Un valore "
-                "letterale o una parola isolata non basta per classificarlo come candidato SQLi."
+                "Non è stata riconosciuta una struttura SQL significativa fuori da stringhe e commenti. "
+                "Un valore letterale o una parola isolata non basta per classificarlo come candidato SQLi."
+            )
+
+        if query_template.strip():
+            syntax_issues = self._parse_in_context(query_template, value, profile)
+            issues.extend(syntax_issues)
+            if not syntax_issues:
+                notes.append(
+                    "La query completa è stata analizzata staticamente con SQLGlot "
+                    f"usando il dialetto {profile}. Il parsing non verifica schema, "
+                    "funzioni disponibili o comportamento del DBMS reale."
+                )
+        else:
+            issues.append(
+                "Query di contesto non fornita: non è possibile stabilire se il frammento "
+                "sia sintatticamente valido nel punto di inserimento. Fornire una query "
+                f"con un solo segnaposto {SQL_INPUT_PLACEHOLDER}."
             )
 
         if context_hint.strip():
@@ -377,6 +450,7 @@ class SQLiValidator:
     def validate_batch(self, generation_result: Any, dbms: str | None = None) -> SQLiBatchValidationResult:
         payloads: Iterable[Any] = getattr(generation_result, "payloads", generation_result)
         default_dbms = dbms or getattr(generation_result, "dbms", "unknown") or "unknown"
+        query_template = str(getattr(generation_result, "context", "") or "")
         assessments: list[SQLiAssessment] = []
         seen: dict[tuple[str, str], str] = {}
 
@@ -387,7 +461,13 @@ class SQLiValidator:
             if profile == "all":
                 profile = "unknown"
             context_hint = str(getattr(payload, "context_hint", "") or "")
-            assessment = self.validate_payload(payload_id, raw, profile, context_hint)
+            assessment = self.validate_payload(
+                payload_id,
+                raw,
+                profile,
+                context_hint,
+                query_template=query_template,
+            )
 
             normalized = re.sub(r"\s+", " ", str(raw).strip()).casefold()
             duplicate_key = (profile, normalized)
@@ -413,6 +493,7 @@ class SQLiValidator:
 __all__ = [
     "DBMS_PROFILES",
     "DBMS_ALIASES",
+    "SQL_INPUT_PLACEHOLDER",
     "normalize_dbms",
     "SQLiAssessment",
     "SQLiBatchValidationResult",

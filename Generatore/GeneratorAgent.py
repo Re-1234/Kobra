@@ -111,7 +111,16 @@ class GeneratorAgent:
         if normalized_vuln_type not in _SQLI_VULN_NAMES:
             return self._generate_single(vuln_type, filter_description, dbms="unknown")
 
+        from Generatore.sql_validator import SQL_INPUT_PLACEHOLDER
+        if not filter_description or filter_description.count(SQL_INPUT_PLACEHOLDER) != 1:
+            raise ValueError(
+                "Per SQLi serve una query di laboratorio con un solo segnaposto "
+                f"{SQL_INPUT_PLACEHOLDER!r} nel punto d'inserimento."
+            )
+
         selected_dbms = normalize_dbms(dbms)
+        if selected_dbms == "unknown":
+            raise ValueError("Per SQLi selezionare MySQL, PostgreSQL, SQLite, SQL Server oppure all.")
         profiles = DBMS_PROFILES if selected_dbms == "all" else (selected_dbms,)
         successful_batches: list[GenerationResult] = []
         generation_errors: dict[str, str] = {}
@@ -348,7 +357,7 @@ class GeneratorAgent:
         repair_raw_outputs: list[str] = [result.raw_model_output]
 
         if is_sqli:
-            initial_validation = self.sqli_validator.validate_batch(result.payloads, dbms=dbms)
+            initial_validation = self.sqli_validator.validate_batch(result, dbms=dbms)
         else:
             initial_validation = self.payload_validator.validate_batch(result)
 
@@ -393,7 +402,10 @@ class GeneratorAgent:
             # se un duplicato precedente è stato scartato, questo elemento
             # potrebbe non richiedere più una riparazione.
             current_assessment = self._validate_candidate(
-                current_candidate, result.vuln_type, dbms=dbms
+                current_candidate,
+                result.vuln_type,
+                dbms=dbms,
+                query_template=result.context,
             )
             current_issues = list(current_assessment.issues)
             duplicate_of = self._find_duplicate_id(
@@ -468,7 +480,10 @@ class GeneratorAgent:
                         replacement.context_hint = current_candidate.context_hint
 
                     assessment = self._validate_candidate(
-                        replacement, result.vuln_type, dbms=dbms
+                        replacement,
+                        result.vuln_type,
+                        dbms=dbms,
+                        query_template=result.context,
                     )
                     replacement_issues = list(assessment.issues)
                     duplicate_of = self._find_duplicate_id(
@@ -568,7 +583,7 @@ class GeneratorAgent:
         if repaired_result.payloads:
             if is_sqli:
                 final_validation = self.sqli_validator.validate_batch(
-                    repaired_result.payloads, dbms=dbms
+                    repaired_result, dbms=dbms
                 )
             else:
                 final_validation = self.payload_validator.validate_batch(repaired_result)
@@ -607,6 +622,7 @@ class GeneratorAgent:
         vuln_type: str,
         *,
         dbms: str = "unknown",
+        query_template: str = "",
     ):
         """Adatta l'interfaccia dei due validatori allo stesso contratto."""
         if vuln_type.strip().lower() in _SQLI_VULN_NAMES:
@@ -615,6 +631,7 @@ class GeneratorAgent:
                 value=candidate.raw,
                 dbms=dbms,
                 context_hint=candidate.context_hint,
+                query_template=query_template,
             )
         return self.payload_validator.validate_payload(
             candidate.id,
@@ -650,7 +667,7 @@ class GeneratorAgent:
         filter_description: Optional[str],
         repair_attempt: int,
     ) -> list[dict]:
-        """Costruisce feedback SQLi mirato senza assumere una query fissa."""
+        """Costruisce feedback SQLi usando la query modello fornita dall'utente."""
         system_prompt = next(
             (str(message.get("content", "")) for message in base_messages if message.get("role") == "system"),
             "Assistente per test SQL non distruttivi in un laboratorio autorizzato.",
@@ -676,10 +693,10 @@ ERRORI RILEVATI DAL VALIDATORE:
 {issue_text}
 
 ISTRUZIONI:
-- Correggi gli errori riportati senza inventare una query applicativa che non è stata fornita.
-- Mantieni il dialetto DBMS indicato e non mescolare sintassi di altri motori.
-- Non presumere che il valore sia inserito in una stringa tra apici o in un campo numerico, a meno che il contesto dichiarato lo specifichi.
-- Restituisci un frammento di input completo per il context_hint dichiarato; se il contesto resta sconosciuto, indica questo limite nel context_hint.
+- Usa ESCLUSIVAMENTE la query di laboratorio e il segnaposto indicato nel contesto originale.
+- Correggi il valore raw in modo che la query completa, dopo la sostituzione, sia una singola SELECT analizzabile nel dialetto richiesto.
+- Non inventare tabelle, colonne o alias; non restituire una query completa nel campo raw.
+- Se non esiste una correzione coerente con la query, non inventare testo: mantieni il candidato non valido.
 - Non introdurre istruzioni multiple, comandi che modificano dati/schema, accesso a file, esecuzione di comandi o lettura di dati riservati.
 - Mantieni lo stesso ID e conserva technique_hint quando ancora valido.
 

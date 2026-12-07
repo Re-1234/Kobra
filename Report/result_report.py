@@ -57,12 +57,14 @@ def _write_sqli_assessment(
     dbms: str,
     context_hint: str,
     label: str,
+    query_template: str = "",
 ) -> None:
     assessment = validator.validate_payload(
         payload_id=payload_id,
         value=value,
         dbms=dbms,
         context_hint=context_hint,
+        query_template=query_template,
     )
     lines.append(f"Controllo statico {label}: {assessment.status}")
     for issue in assessment.issues:
@@ -132,6 +134,8 @@ def write_result_report(
         requested_dbms = _display(_get(generation_result, "dbms", "all"), "all")
         lines.extend([
             f"Profili DBMS richiesti: {requested_dbms}",
+            "Query SQL di laboratorio:",
+            str(_get(generation_result, "context", "") or "<non fornita>"),
             "NOTA: i controlli SQLi sono statici e preliminari. Non eseguono query e non",
             "dimostrano la vulnerabilità. La compatibilità effettiva dipende dalla query",
             "che incorpora l'input, dal driver, dal DBMS e dal contesto applicativo reale.",
@@ -218,7 +222,14 @@ def write_result_report(
                     raw or "<vuoto>",
                 ])
                 _write_sqli_assessment(
-                    lines, validator, payload_id, raw, profile, context_hint, "originale"
+                    lines,
+                    validator,
+                    payload_id,
+                    raw,
+                    profile,
+                    context_hint,
+                    "originale",
+                    query_template=str(_get(generation_result, "context", "") or ""),
                 )
 
                 if item is None:
@@ -243,7 +254,14 @@ def write_result_report(
                     f"Esito euristico tecniche: {'PARZIALE' if failed else 'COERENTE'}",
                 ])
                 _write_sqli_assessment(
-                    lines, validator, payload_id, transformed, profile, context_hint, "trasformato"
+                    lines,
+                    validator,
+                    payload_id,
+                    transformed,
+                    profile,
+                    context_hint,
+                    "trasformato",
+                    query_template=str(_get(generation_result, "context", "") or ""),
                 )
                 lines.append("")
 

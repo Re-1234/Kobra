@@ -473,6 +473,7 @@ def _validate_payload_shape(
     vuln_type: str,
     dbms: str = "unknown",
     context_hint: str = "",
+    query_template: str = "",
 ) -> None:
     if not isinstance(payload, str) or not payload.strip():
         raise ValueError("Il payload restituito è vuoto o non testuale")
@@ -512,6 +513,7 @@ def _validate_payload_shape(
             value=decoded,
             dbms=dbms,
             context_hint=context_hint,
+            query_template=query_template,
         )
         if not assessment.accepted:
             raise ValueError(
@@ -895,6 +897,7 @@ class ObfuscatorAgent:
             generation_result.vuln_type,
             dbms=original_payload.dbms,
             context_hint=original_payload.context_hint,
+            query_template=generation_result.context,
         )
 
         requested = requested_techniques or []

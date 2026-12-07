@@ -17,7 +17,7 @@ from Offuscatore.techinique_planner import (
     build_technique_plan,
     normalise_technique_name,
 )
-from Generatore.sql_validator import DBMS_PROFILES, normalize_dbms
+from Generatore.sql_validator import DBMS_PROFILES, SQL_INPUT_PLACEHOLDER, normalize_dbms
 
 logger = logging.getLogger(__name__)
 MODELLO = "llama3.2"
@@ -96,6 +96,28 @@ def orchestra(
     dbms: str = "all",
 ) -> dict:
     """Pipeline Kobra; per SQLi genera un batch per ciascun DBMS richiesto."""
+    if vuln_type.strip().lower() in {"sqli", "sql-injection", "sql_injection"}:
+        if not filter_description or filter_description.count(SQL_INPUT_PLACEHOLDER) != 1:
+            return {
+                "rifiutato": True,
+                "motivo_rifiuto": (
+                    "Per SQLi serve la query SQL di laboratorio con un solo segnaposto "
+                    f"{SQL_INPUT_PLACEHOLDER!r} nel punto esatto in cui viene inserito l'input. "
+                    "Senza il contesto reale non è possibile generare frammenti SQL sensati."
+                ),
+                "generazione": None,
+                "piano_tecniche": None,
+                "offuscamento": None,
+            }
+        if normalize_dbms(dbms) == "unknown":
+            return {
+                "rifiutato": True,
+                "motivo_rifiuto": "Il profilo unknown non consente un controllo sintattico per dialetto. Seleziona un DBMS specifico oppure all.",
+                "generazione": None,
+                "piano_tecniche": None,
+                "offuscamento": None,
+            }
+
     gen_config = generator_config or GeneratorAgentConfig(
         model=MODELLO,
         expected_payload_count=n,
@@ -219,14 +241,18 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, handlers=[console_handler, file_handler], force=True)
 
     vulnerability_type = input("Tipo di vulnerabilità (xss / sqli / cmd_injection): ").strip()
-    filter_desc = input("Descrizione del filtro/contesto (vuoto se nessuno): ").strip() or None
-
     selected_dbms = "all"
     if vulnerability_type.strip().lower() in {"sqli", "sql-injection", "sql_injection"}:
+        filter_desc = input(
+            "Query SQL di laboratorio con un solo segnaposto "
+            f"{SQL_INPUT_PLACEHOLDER} nel punto d'inserimento: "
+        ).strip() or None
         dbms_input = input(
-            "DBMS da testare (all / mysql / postgresql / sqlite / sqlserver / unknown) [all]: "
+            "DBMS da testare (all / mysql / postgresql / sqlite / sqlserver) [all]: "
         ).strip()
         selected_dbms = normalize_dbms(dbms_input or "all")
+    else:
+        filter_desc = input("Descrizione del filtro/contesto (vuoto se nessuno): ").strip() or None
 
     result = orchestra(
         vulnerability_type,
