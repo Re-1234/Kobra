@@ -417,16 +417,23 @@ class SQLiValidator:
         if len(value) > 4096:
             issues.append("Payload eccessivamente lungo per il controllo preliminare (oltre 4096 caratteri).")
 
-        if context_hint.strip().casefold().startswith("sql-artifact:"):
+        context_kind = context_hint.strip().casefold()
+        if context_kind.startswith(("sql-artifact:", "sql-test-case:")):
             artifact_issues = self._validate_sql_artifact(value, profile)
-            notes = [
+            is_test_case = context_kind.startswith("sql-test-case:")
+            notes = ([
+                "Query diagnostica parametrizzata per un test difensivo in ambiente isolato.",
+                "I valori di prova devono essere passati separatamente tramite bind parameters.",
+                "Il test verifica la gestione letterale dell'input; non tenta di aggirare l'autenticazione.",
+            ] if is_test_case else [
                 "Artefatto SQL completo parametrizzato: non è un input da inserire in un campo e non è un payload SQLi.",
                 "La query usa un parametro bind; il valore deve essere passato separatamente tramite il driver.",
                 "Schema illustrativo: verificare nomi di tabella/colonne e placeholder con lo schema e il driver reali.",
-            ]
+            ])
             return SQLiAssessment(
                 payload_id, profile,
-                "TEMPLATE SQL PARAMETRIZZATO" if not artifact_issues else "NON PLAUSIBILE",
+                ("CASO DI TEST SQL PARAMETRIZZATO" if is_test_case else "TEMPLATE SQL PARAMETRIZZATO")
+                if not artifact_issues else "NON PLAUSIBILE",
                 not artifact_issues, artifact_issues, notes,
             )
 

@@ -115,8 +115,13 @@ def applicable_techniques(payload: Any, vuln_type: str = "xss") -> list[str]:
     # Una query parametrizzata è un artefatto SQL da consegnare/integrare, non
     # un payload da offuscare. Manteniamo il passaggio nel planner comune, ma
     # non inventiamo trasformazioni cosmetiche prive di utilità difensiva.
-    if str(_get(payload, "artifact_type", "input_value")) == "sql_statement":
+    artifact_type = str(_get(payload, "artifact_type", "input_value"))
+    if artifact_type == "sql_statement":
         return []
+    if artifact_type == "sql_test_case":
+        # I casi di test sono query SELECT parametrizzate; il solo case-mixing
+        # delle keyword SQL è una trasformazione cosmetica e semantics-preserving.
+        return ["case-mixing"] if _SQL_KEYWORD_RE.search(raw) else []
 
     if kind == "xss":
         if re.search(r"<[A-Za-z][^>]*>", raw):

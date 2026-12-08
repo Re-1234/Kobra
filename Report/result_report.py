@@ -95,7 +95,7 @@ def write_result_report(
     generated_payloads = _get(generation_result, "payloads", []) or []
     sql_artifact_mode = (
         vuln_type.lower() in {"sqli", "sql-injection", "sql_injection"}
-        and any(_get(item, "artifact_type", "input_value") == "sql_statement" for item in generated_payloads)
+        and any(_get(item, "artifact_type", "input_value") in {"sql_statement", "sql_test_case"} for item in generated_payloads)
     )
     transformed_items = _get(obfuscation_result, "items", []) or [] if obfuscation_result is not None else []
     plan = technique_plan or {}
@@ -124,7 +124,8 @@ def write_result_report(
         f"Modello generatore: {model}",
         f"Artefatti SQL generati: {len(generated_payloads)}" if sql_artifact_mode else f"Payload generati: {len(generated_payloads)}",
         f"Varianti ottenute: {len(transformed_items)}",
-        f"Template SQL non offuscati: {len(skipped_ids)}" if sql_artifact_mode else f"Payload senza variante: {len(skipped_ids)}",
+        (f"Template applicativi mantenuti: {sum(1 for item in generated_payloads if _get(item, 'artifact_type', '') == 'sql_statement')}" if sql_artifact_mode else f"Payload senza variante: {len(skipped_ids)}"),
+        (f"Casi di test senza variante: {sum(1 for item in generated_payloads if _get(item, 'artifact_type', '') == 'sql_test_case' and str(_get(item, 'id', '')) not in transformed_by_id)}" if sql_artifact_mode else ""),
         f"Candidati scartati dopo validazione/riparazione: {len(candidate_errors)}",
         "",
     ]
@@ -144,10 +145,10 @@ def write_result_report(
             "Query SQL di laboratorio:" if has_query_template else "Descrizione del contesto applicativo:",
             supplied_context,
             "Modalità di validazione: query concreta (parser SQL)" if has_query_template else
-            ("Modalità di generazione: template SQL parametrizzato illustrativo" if sql_artifact_mode else
+            ("Modalità di generazione: template SQL e casi diagnostici parametrizzati" if sql_artifact_mode else
              "Modalità di validazione: descrittiva (analisi euristiche; query reale non fornita)"),
             "NOTA: i controlli sono statici e non eseguono query sul DBMS reale.",
-            ("I template generati sono esempi parametrizzati: non sono payload SQLi e non dimostrano la vulnerabilità." if sql_artifact_mode else
+            ("Gli artefatti sono query parametrizzate e casi diagnostici difensivi: non sono payload per aggirare l'autenticazione e non dimostrano la vulnerabilità." if sql_artifact_mode else
              "In modalità descrittiva non è possibile confermare il comportamento della query effettiva o la presenza di una vulnerabilità."),
             "",
         ])
@@ -157,7 +158,7 @@ def write_result_report(
                 "ANALISI STRUTTURATA DEL CONTESTO (euristica):",
                 context_analysis.to_prompt_text(),
                 "",
-                ("In modalità descrittiva vengono generati template SQL parametrizzati illustrativi, non input da inserire e non payload SQLi." if sql_artifact_mode else
+                ("In modalità descrittiva vengono generati template applicativi e casi diagnostici SQL parametrizzati; non vengono generati input offensivi." if sql_artifact_mode else
                  "In modalità descrittiva i valori ordinari sono dati di test, non payload SQLi."),
                 "I nomi di tabelle/colonne sono assunzioni esplicite e vanno adattati allo schema reale." if sql_artifact_mode else
                 "La descrizione non consente di inferire query o schema reali.",
@@ -205,9 +206,10 @@ def write_result_report(
             lines.extend([
                 "-" * 78,
                 f"DBMS: {profile.upper()}",
-                f"Query SQL generate: {len(profile_payloads)}" if sql_artifact_mode else f"Payload generati: {len(profile_payloads)}",
+                f"Artefatti SQL generati: {len(profile_payloads)}" if sql_artifact_mode else f"Payload generati: {len(profile_payloads)}",
                 f"Varianti ottenute: {len(profile_items)}",
-                f"Template non offuscati: {len(profile_skipped)}" if sql_artifact_mode else f"Payload senza variante: {len(profile_skipped)}",
+                (f"Template mantenuti: {sum(1 for item in profile_payloads if _get(item, 'artifact_type', '') == 'sql_statement')}" if sql_artifact_mode else f"Payload senza variante: {len(profile_skipped)}"),
+                (f"Casi di test senza variante: {sum(1 for item in profile_payloads if _get(item, 'artifact_type', '') == 'sql_test_case' and str(_get(item, 'id', '')) not in transformed_by_id)}" if sql_artifact_mode else ""),
                 f"Candidati scartati: {sum(1 for candidate_id in candidate_errors if candidate_id.startswith(profile + '_'))}",
             ])
             if profile in dbms_errors:
@@ -240,9 +242,19 @@ def write_result_report(
                     f"Contesto dichiarato: {context_hint or 'non specificato'}",
                     f"Tecniche candidate: {', '.join(candidate_list) if candidate_list else 'n/d'}",
                     f"Tecniche pianificate: {', '.join(requested) if requested else 'n/d'}",
-                    "CODICE SQL GENERATO:" if _get(payload, "artifact_type", "input_value") == "sql_statement" else "INPUT DI TEST GENERATO:",
+                    ("TEMPLATE SQL APPLICATIVO:" if _get(payload, "artifact_type", "input_value") == "sql_statement" else
+                     "QUERY SQL DI TEST DI ROBUSTEZZA:" if _get(payload, "artifact_type", "input_value") == "sql_test_case" else
+                     "INPUT DI TEST GENERATO:"),
                     raw or "<vuoto>",
                 ])
+                metadata = _get(payload, "metadata", {}) or {}
+                if _get(payload, "artifact_type", "input_value") == "sql_test_case":
+                    lines.extend([
+                        f"Test: {_display(metadata.get('test_name'))}",
+                        f"Scopo: {_display(metadata.get('purpose'))}",
+                        f"Parametri bind: {metadata.get('parameters', {})}",
+                        f"Comportamento atteso: {_display(metadata.get('expected_behavior'))}",
+                    ])
                 _write_sqli_assessment(
                     lines,
                     validator,
@@ -255,14 +267,14 @@ def write_result_report(
                 )
 
                 if item is None:
-                    is_sql_artifact = _get(payload, "artifact_type", "input_value") == "sql_statement"
+                    is_sql_template = _get(payload, "artifact_type", "input_value") == "sql_statement"
                     reason = (
-                        "La query parametrizzata viene mantenuta come codice SQL; non si applicano tecniche di offuscamento ai template sicuri."
-                        if is_sql_artifact else
+                        "La query parametrizzata applicativa viene mantenuta come codice SQL; l'offuscamento non è applicabile al template."
+                        if is_sql_template else
                         failure_reasons.get(payload_id, "il payload non compare tra gli output validati dell'Offuscatore.")
                     )
                     lines.extend([
-                        "STATO OFFUSCAMENTO: NON APPLICABILE (TEMPLATE SQL)" if is_sql_artifact else "STATO OFFUSCAMENTO: NESSUNA VARIANTE OTTENUTA",
+                        "STATO OFFUSCAMENTO: NON APPLICABILE (TEMPLATE SQL)" if is_sql_template else "STATO OFFUSCAMENTO: NESSUNA VARIANTE OTTENUTA",
                         f"Tecniche pianificate: {', '.join(requested) if requested else 'n/d'}",
                         f"Motivo: {reason}",
                         "",
@@ -301,13 +313,24 @@ def write_result_report(
         for profile in ordered_profiles:
             ids = [str(_get(payload, "id", "")) for payload in groups[profile]]
             profile_variants = sum(1 for payload_id in ids if payload_id in transformed_by_id)
-            lines.append(
-                (f"{profile.upper()}: query_generate={len(ids)}, varianti_offuscate={profile_variants}, "
-                 f"template_non_offuscati={len(ids) - profile_variants}")
-                if sql_artifact_mode else
-                f"{profile.upper()}: generati={len(ids)}, varianti={profile_variants}, "
-                f"senza_variante={len(ids) - profile_variants}"
-            )
+            if sql_artifact_mode:
+                profile_items = groups[profile]
+                template_count = sum(1 for payload in profile_items if _get(payload, "artifact_type", "") == "sql_statement")
+                test_cases = [payload for payload in profile_items if _get(payload, "artifact_type", "") == "sql_test_case"]
+                test_without_variant = sum(
+                    1 for payload in test_cases
+                    if str(_get(payload, "id", "")) not in transformed_by_id
+                )
+                lines.append(
+                    f"{profile.upper()}: artefatti={len(ids)}, template={template_count}, "
+                    f"casi_test={len(test_cases)}, varianti={profile_variants}, "
+                    f"casi_test_senza_variante={test_without_variant}"
+                )
+            else:
+                lines.append(
+                    f"{profile.upper()}: generati={len(ids)}, varianti={profile_variants}, "
+                    f"senza_variante={len(ids) - profile_variants}"
+                )
         if dbms_errors:
             lines.append("Profili non generati: " + ", ".join(sorted(dbms_errors)))
 
@@ -364,7 +387,7 @@ def write_result_report(
         "=" * 78,
         "RIEPILOGO",
         "=" * 78,
-        (f"ID template non offuscati: {', '.join(skipped_ids) if skipped_ids else 'nessuno'}" if sql_artifact_mode else
+        (f"ID casi di test SQL senza variante: {', '.join(str(_get(item, 'id', '')) for item in generated_payloads if _get(item, 'artifact_type', '') == 'sql_test_case' and str(_get(item, 'id', '')) not in transformed_by_id) or 'nessuno'}" if sql_artifact_mode else
          f"ID senza variante: {', '.join(skipped_ids) if skipped_ids else 'nessuno'}"),
     ])
 

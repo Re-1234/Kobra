@@ -15,8 +15,10 @@ class PayloadCandidate:
     technique_hint: str = ""
     dbms: str = "unknown"
     context_hint: str = ""
-    # input_value = normale stringa di test; sql_statement = codice SQL completo.
+    # input_value = valore ordinario; sql_statement = template applicativo;
+    # sql_test_case = query parametrizzata associata a dati/asserzioni di test difensivi.
     artifact_type: str = "input_value"
+    metadata: dict = field(default_factory=dict)
 
 
 @dataclass

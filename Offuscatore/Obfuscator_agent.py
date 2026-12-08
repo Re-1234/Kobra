@@ -98,6 +98,17 @@ def _sql_keyword_case_changed(original: str, transformed: str) -> bool:
     )
 
 
+
+
+def _apply_sql_keyword_case_mix(value: str) -> str:
+    """Cambia soltanto il case delle keyword SQL note; non tocca valori/identificatori."""
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return token.lower() if token.isupper() else token.upper()
+
+    return _SQL_KEYWORD_RE.sub(replace, value)
+
+
 def _has_malformed_escape_sequences(transformed: str) -> bool:
     """Rileva sequenze di escape 'simili' ma sintatticamente rotte, come
     '\\u' non seguito da 4 cifre esadecimali o '&' non seguito da un'entità
@@ -756,6 +767,14 @@ class ObfuscatorAgent:
         failure_reasons: dict[str, str] = {}
 
         for payload in generation_result.payloads:
+            artifact_type = getattr(payload, "artifact_type", "input_value")
+            if artifact_type == "sql_statement":
+                skipped_payloads.append(payload.id)
+                failure_reasons[payload.id] = (
+                    "template applicativo parametrizzato: non si applica offuscamento al codice SQL sicuro."
+                )
+                continue
+
             requested: list[str] = []
             for name in technique_plan.get(payload.id, []):
                 canonical = normalise_technique_name(name)
@@ -770,6 +789,38 @@ class ObfuscatorAgent:
                 continue
 
             sequence = [name for name in TECHNIQUE_APPLICATION_ORDER if name in requested]
+
+            if artifact_type == "sql_test_case":
+                if "case-mixing" not in sequence:
+                    skipped_payloads.append(payload.id)
+                    failure_reasons[payload.id] = "nessuna trasformazione SQL sicura applicabile."
+                    continue
+                transformed = _apply_sql_keyword_case_mix(payload.raw)
+                try:
+                    _validate_payload_shape(
+                        transformed, payload.raw, vuln_type, payload.dbms,
+                        payload.context_hint,
+                    )
+                except ValueError as exc:
+                    skipped_payloads.append(payload.id)
+                    failure_reasons[payload.id] = f"validazione della variante SQL fallita: {exc}"
+                    continue
+                detected = _detect_techniques(payload.raw, transformed, vuln_type)
+                failed = [name for name in requested if name not in detected]
+                if transformed == payload.raw or failed:
+                    skipped_payloads.append(payload.id)
+                    failure_reasons[payload.id] = "case-mixing SQL non rilevato o nessuna modifica applicabile."
+                    continue
+                all_items.append(
+                    ObfuscatedPayload(
+                        original_id=payload.id, obfuscated=transformed,
+                        technique="case-mixing", technique_plausibile=True,
+                        techniques_requested=requested, techniques_detected=detected,
+                        techniques_failed=[], dbms=payload.dbms,
+                    )
+                )
+                continue
+
             current_text = payload.raw
             failed_steps: list[str] = []
             detected_after_steps: list[str] = []
@@ -784,6 +835,7 @@ class ObfuscatorAgent:
                     dbms=payload.dbms,
                     context_hint=payload.context_hint,
                     artifact_type=getattr(payload, "artifact_type", "input_value"),
+                    metadata=dict(getattr(payload, "metadata", {}) or {}),
                 )
                 single_result = GenerationResult(
                     vuln_type=vuln_type,

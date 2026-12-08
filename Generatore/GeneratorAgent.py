@@ -30,6 +30,7 @@ from Generatore.payload_validator import PayloadValidator, XSS_GENERATION_RULES
 from Generatore.sql_validator import DBMS_PROFILES, SQLiValidator, normalize_dbms, SQL_INPUT_PLACEHOLDER
 from Generatore.Context_analyzer import analyze_application_context
 from Generatore.sql_artifact_generator import build_parameterized_auth_query
+from Generatore.sql_test_case_generator import build_auth_input_test_cases
 
 logger = logging.getLogger(__name__)
 
@@ -220,11 +221,10 @@ class GeneratorAgent:
     def _generate_descriptive_sql_artifacts(
         self, *, vuln_type: str, context_description: str, dbms: str
     ) -> GenerationResult:
-        """Genera template SQL parametrizzati partendo dal contesto descritto.
+        """Genera template applicativi e casi diagnostici SQL parametrizzati.
 
-        La descrizione non consente di ricostruire la query reale. Per questo
-        metodo produce un template sicuro e dichiaratamente illustrativo; la
-        pipeline successiva resta quella comune a Kobra.
+        Il template applicativo resta distinto dai casi di test. Questi ultimi
+        verificano la gestione letterale di valori innocui tramite parametri bind.
         """
         analysis = analyze_application_context(context_description)
         profiles = DBMS_PROFILES if dbms == "all" else (dbms,)
@@ -234,50 +234,63 @@ class GeneratorAgent:
         raw_outputs: list[str] = []
 
         for profile in profiles:
-            candidate_id = f"{profile}_p1"
             try:
-                artifact = build_parameterized_auth_query(analysis, profile)
+                template_id = f"{profile}_template_p1"
+                template = build_parameterized_auth_query(analysis, profile)
                 assessment = self.sqli_validator.validate_payload(
-                    payload_id=candidate_id,
-                    value=artifact.sql,
-                    dbms=profile,
+                    payload_id=template_id, value=template.sql, dbms=profile,
                     context_hint="sql-artifact:parameterized-auth-query",
                 )
                 if not assessment.accepted:
-                    raise ValueError(" | ".join(assessment.issues))
-
-                candidate = PayloadCandidate(
-                    id=f"{profile}_p1",
-                    raw=artifact.sql,
-                    technique_hint="",
-                    dbms=profile,
+                    raise ValueError("Template non valido: " + " | ".join(assessment.issues))
+                candidates.append(PayloadCandidate(
+                    id=template_id, raw=template.sql, dbms=profile,
                     context_hint="sql-artifact:parameterized-auth-query",
                     artifact_type="sql_statement",
+                    metadata={"assumptions": list(template.assumptions), "notes": list(template.notes)},
+                ))
+                raw_outputs.append(f"--- {profile.upper()} TEMPLATE ---\n{template.sql}")
+
+                test_cases = build_auth_input_test_cases(analysis, profile)
+                for index, case in enumerate(test_cases, start=1):
+                    candidate_id = f"{profile}_test_p{index}"
+                    test_assessment = self.sqli_validator.validate_payload(
+                        payload_id=candidate_id, value=case.sql, dbms=profile,
+                        context_hint=f"sql-test-case:{case.name}",
+                    )
+                    if not test_assessment.accepted:
+                        candidate_errors[candidate_id] = " | ".join(test_assessment.issues)
+                        continue
+                    metadata = {
+                        "test_name": case.name,
+                        "parameters": dict(case.parameters),
+                        "expected_behavior": case.expected_behavior,
+                        "purpose": case.purpose,
+                        "assumptions": list(case.assumptions),
+                    }
+                    candidates.append(PayloadCandidate(
+                        id=candidate_id, raw=case.sql, dbms=profile,
+                        context_hint=f"sql-test-case:{case.name}",
+                        artifact_type="sql_test_case", metadata=metadata,
+                    ))
+                    raw_outputs.append(
+                        f"--- {profile.upper()} TEST {case.name} ---\n{case.sql}\n"
+                        f"PARAMETRI: {case.parameters}"
+                    )
+                logger.info(
+                    "Generati template e casi diagnostici SQL per DBMS=%s (test_cases=%d)",
+                    profile, len(test_cases),
                 )
-                candidates.append(candidate)
-                raw_outputs.append(
-                    f"--- {profile.upper()} ---\n{artifact.sql}\n"
-                    + "\n".join(f"ASSUNZIONE: {item}" for item in artifact.assumptions)
-                )
-                logger.info("Template SQL parametrizzato generato per DBMS=%s", profile)
             except (ValueError, TypeError) as exc:
                 dbms_errors[profile] = str(exc)
-                candidate_errors[candidate_id] = str(exc)
-                logger.warning("Template SQL non generato per DBMS=%s: %s", profile, exc)
+                candidate_errors[f"{profile}_template_p1"] = str(exc)
+                logger.warning("Artefatti SQL non generati per DBMS=%s: %s", profile, exc)
 
-        # La modalità descrittiva genera un template per DBMS. Non si forza n=5
-        # perché cinque query ipotetiche sullo stesso schema sconosciuto sarebbero
-        # variazioni arbitrarie, non risultati di qualità.
         return GenerationResult(
-            vuln_type=vuln_type,
-            context=context_description,
-            payloads=candidates,
-            model=f"{self.config.model} + SQLTemplateBuilder",
-            temperature=self.config.temperature,
-            raw_model_output="\n\n".join(raw_outputs),
-            dbms=dbms,
-            dbms_errors=dbms_errors,
-            candidate_errors=candidate_errors,
+            vuln_type=vuln_type, context=context_description, payloads=candidates,
+            model=f"{self.config.model} + ContextAnalyzer + SQLTestCaseBuilder",
+            temperature=self.config.temperature, raw_model_output="\n\n".join(raw_outputs),
+            dbms=dbms, dbms_errors=dbms_errors, candidate_errors=candidate_errors,
         )
 
     def _generate_single(
