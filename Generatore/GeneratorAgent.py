@@ -34,92 +34,23 @@ import requests
 from Models import PayloadCandidate, GenerationResult
 from Generatore.payload_validator import PayloadValidator, XSS_GENERATION_RULES
 from Generatore.sql_validator import DBMS_PROFILES, SQLiValidator, normalize_dbms
+from Generatore.Xss_generation_lib import (
+    _SQLI_REPAIR_EXAMPLE_VARIANTS,
+    _XSS_REPAIR_EXAMPLE_VARIANTS,
+    _normalize_for_duplicate_check,
+    _pick_repair_examples,
+    _similarity,
+    _structural_fingerprint,
+    _xss_batch_diversity_issues,
+    _xss_markup_integrity_issues,
+    _xss_primary_tag_family,
+)
 
 logger = logging.getLogger(__name__)
 
 _SQLI_VULN_NAMES = {"sqli", "sql-injection", "sql_injection"}
 
 # Esempi concreti conformi a SQLiValidator (niente OR, commenti --/#, ';' o WAITFOR).
-_SQLI_REPAIR_EXAMPLES = """
-ESEMPI DI VALORI CHE SUPERANO IL VALIDATORE (adatta al contesto dichiarato, non copiare):
-- context_hint "valore numerico, non quotato" -> raw: "1 AND 1=1"
-- context_hint "valore numerico, non quotato" -> raw: "1 AND 2>1"
-- context_hint "valore testuale tra apici singoli" -> raw: "' AND '1'='1"
-- context_hint "valore testuale tra apici singoli" -> raw: "' AND 'lab'='lab"
-In tutti i casi, fuori da una stringa letterale, e' visibile una condizione AND
-con un operatore di confronto (=, <>, !=, <=, >=, <, >, LIKE) e due operandi
-riconoscibili, senza OR, senza commenti (--, /*, #), senza ';' e senza funzioni
-ad alto rischio. Un valore come "42", "test_value" o "AND 1=" viene sempre respinto.
-""".strip()
-
-_XSS_REPAIR_EXAMPLES = """
-ESEMPI DI VALORI CHE SUPERANO IL VALIDATORE (adatta al contesto, non copiare):
-- {"raw": "<script>alert('KOBRA-XSS')</script>", "technique_hint": "elemento script"}
-- {"raw": "<img src=x onerror=alert(1)>", "technique_hint": "event handler onerror"}
-- {"raw": "<svg onload=alert('KOBRA-XSS')>", "technique_hint": "event handler onload su svg"}
-In tutti i casi c'e' un tag HTML completo E un trigger JavaScript riconoscibile
-(un elemento <script>, oppure un event handler come onerror/onload/onclick).
-Un valore come solo testo, un URL isolato, o un tag senza alcun trigger JS
-(es. un semplice <iframe src="...">) viene sempre respinto.
-""".strip()
-
-# Varianti additive: l'originale resta la prima variante, gli altri pool
-# servono a evitare che il modello ricicli lo stesso pattern di esempio
-# ad ogni riparazione. Vengono scelte in modo deterministico da
-# _pick_repair_examples in base a (payload_id, repair_attempt).
-_XSS_REPAIR_EXAMPLE_VARIANTS: tuple[str, ...] = (
-    _XSS_REPAIR_EXAMPLES,
-    """
-ESEMPI DI VALORI CHE SUPERANO IL VALIDATORE (adatta al contesto, non copiare):
-- {"raw": "<svg onload=alert('KOBRA-XSS')>", "technique_hint": "event handler onload su svg"}
-- {"raw": "<body onload=alert(1)>", "technique_hint": "event handler onload su body"}
-- {"raw": "<details open ontoggle=alert(1)>", "technique_hint": "event handler ontoggle"}
-In tutti i casi c'e' un tag HTML completo E un trigger JavaScript riconoscibile.
-Un valore come solo testo, un URL isolato, o un tag senza alcun trigger JS
-viene sempre respinto.
-""".strip(),
-    """
-ESEMPI DI VALORI CHE SUPERANO IL VALIDATORE (adatta al contesto, non copiare):
-- {"raw": "<input autofocus onfocus=alert(1)>", "technique_hint": "event handler onfocus"}
-- {"raw": "<a href=javascript:alert(1)>click</a>", "technique_hint": "pseudo-protocollo javascript: in href"}
-In tutti i casi c'e' un tag HTML completo E un trigger JavaScript riconoscibile.
-Un valore come solo testo o un URL isolato viene sempre respinto.
-""".strip(),
-)
-
-_SQLI_REPAIR_EXAMPLE_VARIANTS: tuple[str, ...] = (
-    _SQLI_REPAIR_EXAMPLES,
-    """
-ESEMPI DI VALORI CHE SUPERANO IL VALIDATORE (adatta al contesto dichiarato, non copiare):
-- context_hint "valore numerico, non quotato" -> raw: "1 AND 2>1"
-- context_hint "valore numerico, non quotato" -> raw: "7 AND 3<>4"
-- context_hint "valore testuale tra apici singoli" -> raw: "' AND 'lab'='lab"
-- context_hint "valore testuale tra apici singoli" -> raw: "' AND 3>=2"
-Niente OR, niente commenti (--, /*, #), niente ';' o funzioni ad alto rischio.
-""".strip(),
-    """
-ESEMPI DI VALORI CHE SUPERANO IL VALIDATORE (adatta al contesto dichiarato, non copiare):
-- context_hint "valore numerico, non quotato" -> raw: "42 AND 1<>2"
-- context_hint "valore numerico, non quotato" -> raw: "100 AND 5<=5"
-- context_hint "valore testuale tra apici singoli" -> raw: "' AND 2<=2"
-Niente OR, niente commenti (--, /*, #), niente ';' o funzioni ad alto rischio.
-""".strip(),
-)
-
-
-def _pick_repair_examples(
-    variants: tuple[str, ...],
-    payload_id: str,
-    repair_attempt: int,
-) -> str:
-    """Sceglie un blocco di esempi diverso per (payload, tentativo).
-
-    Deterministico all'interno dello stesso processo: due riparazioni
-    consecutive sullo stesso payload non mostrano lo stesso testo, mentre
-    payload diversi partono da pool diversi. Non dipende da Ollama.
-    """
-    idx = (abs(hash(payload_id)) + repair_attempt) % len(variants)
-    return variants[idx]
 
 
 @dataclass
@@ -332,7 +263,7 @@ class GeneratorAgent:
                 normalized_vuln_type = vuln_type.strip().lower()
 
                 if normalized_vuln_type == "xss" and self.config.validate_xss:
-                    diversity_issues = self._xss_batch_diversity_issues(result.payloads)
+                    diversity_issues = _xss_batch_diversity_issues(result.payloads)
                     if diversity_issues:
                         raise ValueError(
                             "Batch XSS privo della diversita' strutturale minima richiesta "
@@ -429,111 +360,15 @@ class GeneratorAgent:
     # oppure "<svg onload=alert(1)>" vs "<svg onload=alert(2)>" che
     # sfuggirebbero all'uguaglianza esatta di _find_duplicate_id.
     # ------------------------------------------------------------------
-    @staticmethod
-    def _structural_fingerprint(value: str) -> str:
-        """Normalizza i valori variabili per riconoscere lo stesso schema di input."""
-        normalized = str(value).casefold()
-        normalized = re.sub(r"<!--.*?-->", " ", normalized, flags=re.DOTALL)
-        # Il contenuto degli argomenti non deve mascherare il riuso dello stesso
-        # schema (ad esempio alert(1) rispetto ad alert('TEST')).
-        normalized = re.sub(
-            r"\b([a-z_$][a-z0-9_$]*)\s*\((?:[^()]|\([^()]*\))*\)",
-            lambda match: f"{match.group(1)}(__ARGS__)",
-            normalized,
-        )
-        normalized = re.sub(r"""(['"])[^'"]*\1""", "__STRING__", normalized)
-        normalized = re.sub(r"\b\d+(?:\.\d+)?\b", "__NUMBER__", normalized)
-        normalized = re.sub(r">[^<]*<", "><", normalized)
-        return re.sub(r"\s+", "", normalized)
 
-    @staticmethod
-    def _xss_batch_diversity_issues(payloads: list[PayloadCandidate]) -> list[str]:
-        """Verifica a livello di codice i due vincoli di diversita' che il
-        prompt XSS chiede solo a parole ("alterna script/event handler",
-        "usa almeno due argomenti testuali"). Senza questo controllo un
-        modello locale come llama3.2 ignora spesso l'istruzione in prosa e
-        produce batch strutturalmente omogenei (sempre event-handler su tag
-        non-script, sempre argomenti numerici tipo alert(1)): un batch cosi'
-        blocca di fatto, per ogni payload, le tecniche di offuscamento che
-        richiedono uno script inline (attribute-usage) o una stringa JS da
-        spezzare (template-literal, concatenation), lasciando disponibili
-        solo case-mixing ed encoding.
-        """
-        # Attenzione: la ricerca di apici va ristretta ai frammenti JS veri
-        # (valore di un event-handler on*=, o corpo di <script>). Cercare su
-        # tutto il payload darebbe un falso positivo con qualunque attributo
-        # HTML innocuo tra virgolette (style="width: 100px"), facendo
-        # risultare il vincolo soddisfatto anche quando non c'e' nessuna vera
-        # stringa JavaScript nel batch.
-        event_handler_value_re = re.compile(
-            r"\bon[a-z][a-z0-9_-]*\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
-            re.IGNORECASE,
-        )
-        script_body_re = re.compile(
-            r"<\s*script\b[^>]*>(.*?)</\s*script\s*>", re.IGNORECASE | re.DOTALL,
-        )
-        string_literal_re = re.compile(r"""(['"])[^'"\n]{2,}\1""")
 
-        has_script = any(
-            re.search(r"<\s*script\b", candidate.raw, re.IGNORECASE)
-            for candidate in payloads
-        )
-
-        has_string_arg = False
-        for candidate in payloads:
-            js_fragments = [
-                part
-                for match in event_handler_value_re.finditer(candidate.raw)
-                for part in match.groups()
-                if part is not None
-            ]
-            js_fragments.extend(match.group(1) for match in script_body_re.finditer(candidate.raw))
-            if any(string_literal_re.search(fragment) for fragment in js_fragments):
-                has_string_arg = True
-                break
-
-        issues: list[str] = []
-        if not has_script:
-            issues.append(
-                "nessun candidato usa un elemento <script> inline "
-                "(ne serve almeno uno per rendere valutabile attribute-usage)"
-            )
-        if not has_string_arg:
-            issues.append(
-                "nessun candidato usa un argomento JavaScript testuale tra apici "
-                "(es. alert('KOBRA-XSS')); ne serve almeno uno per rendere "
-                "valutabili template-literal e concatenation"
-            )
-        return issues
-
-    @staticmethod
-    def _xss_primary_tag_family(value: str) -> str:
-        """Restituisce il tag HTML principale, privilegiando quello col trigger.
-
-        La famiglia è basata sul nome del tag, non sui valori degli attributi:
-        <input> con eventi/attributi diversi resta la stessa famiglia.
-        """
-        source = re.sub(r"<!--.*?-->", " ", str(value or ""), flags=re.DOTALL)
-        tag_re = re.compile(r"<\s*(?![!/])([A-Za-z][A-Za-z0-9:-]*)\b([^<>]*)>", re.DOTALL)
-        matches = list(tag_re.finditer(source))
-        if not matches:
-            return "unknown"
-
-        for match in matches:
-            name = match.group(1).casefold()
-            attributes = match.group(2)
-            if name == "script" or re.search(r"\bon[a-z][a-z0-9_-]*\s*=", attributes, re.IGNORECASE):
-                return name
-            if re.search(r"\bhref\s*=\s*[\"']?\s*javascript\s*:", attributes, re.IGNORECASE):
-                return name
-        return matches[0].group(1).casefold()
 
     def _xss_history_tag_counts(self, history: list[dict[str, str]]) -> Counter[str]:
         recent = history[-self.config.xss_history_tag_window:]
         return Counter(
             family
             for record in recent
-            if (family := self._xss_primary_tag_family(record.get("raw", ""))) != "unknown"
+            if (family := _xss_primary_tag_family(record.get("raw", ""))) != "unknown"
         )
 
     def _append_xss_family_context(self, messages: list[dict]) -> list[dict]:
@@ -573,13 +408,13 @@ class GeneratorAgent:
         *,
         excluded_id: str,
     ) -> Optional[str]:
-        family = self._xss_primary_tag_family(candidate.raw)
+        family = _xss_primary_tag_family(candidate.raw)
         if family == "unknown":
             return None
         for other_id in accepted_ids:
             if other_id == excluded_id or other_id not in candidates_by_id:
                 continue
-            other_family = self._xss_primary_tag_family(candidates_by_id[other_id].raw)
+            other_family = _xss_primary_tag_family(candidates_by_id[other_id].raw)
             if other_family == family:
                 return other_id
         return None
@@ -589,7 +424,7 @@ class GeneratorAgent:
         candidate: PayloadCandidate,
         history: list[dict[str, str]],
     ) -> Optional[tuple[str, int]]:
-        family = self._xss_primary_tag_family(candidate.raw)
+        family = _xss_primary_tag_family(candidate.raw)
         if family == "unknown":
             return None
         count = self._xss_history_tag_counts(history).get(family, 0)
@@ -597,23 +432,6 @@ class GeneratorAgent:
             return family, count
         return None
 
-    @staticmethod
-    def _similarity(a: str, b: str) -> float:
-        na = re.sub(r"\s+", " ", a.strip().casefold())
-        nb = re.sub(r"\s+", " ", b.strip().casefold())
-        if not na or not nb:
-            return 0.0
-        ta = set(re.findall(r"[a-z0-9_]+|[^\sa-z0-9_]", na))
-        tb = set(re.findall(r"[a-z0-9_]+|[^\sa-z0-9_]", nb))
-        if not ta or not tb:
-            return 0.0
-        jacc = len(ta & tb) / len(ta | tb)
-        len_ratio = min(len(na), len(nb)) / max(len(na), len(nb))
-        sequence_ratio = SequenceMatcher(None, na, nb, autojunk=False).ratio()
-        return max(
-            0.5 * jacc + 0.5 * len_ratio,
-            0.45 * sequence_ratio + 0.35 * jacc + 0.20 * len_ratio,
-        )
 
     def _find_structural_duplicate_id(
         self,
@@ -622,13 +440,13 @@ class GeneratorAgent:
         *,
         excluded_id: str,
     ) -> Optional[str]:
-        fingerprint = self._structural_fingerprint(candidate.raw)
+        fingerprint = _structural_fingerprint(candidate.raw)
         if not fingerprint:
             return None
         for other_id, other in candidates_by_id.items():
             if other_id == excluded_id:
                 continue
-            if fingerprint == self._structural_fingerprint(other.raw):
+            if fingerprint == _structural_fingerprint(other.raw):
                 return other_id
         return None
 
@@ -647,7 +465,7 @@ class GeneratorAgent:
         for other_id, other in candidates_by_id.items():
             if other_id == excluded_id:
                 continue
-            if self._similarity(candidate.raw, other.raw) >= self.config.diversity_similarity_threshold:
+            if _similarity(candidate.raw, other.raw) >= self.config.diversity_similarity_threshold:
                 return other_id
         return None
 
@@ -676,11 +494,11 @@ class GeneratorAgent:
                     continue
                 cand_b = candidates_by_id[pid_b]
                 same_structure = (
-                    self._structural_fingerprint(cand_a.raw)
-                    == self._structural_fingerprint(cand_b.raw)
+                    _structural_fingerprint(cand_a.raw)
+                    == _structural_fingerprint(cand_b.raw)
                 )
                 too_similar = (
-                    self._similarity(cand_a.raw, cand_b.raw)
+                    _similarity(cand_a.raw, cand_b.raw)
                     >= self.config.diversity_similarity_threshold
                 )
                 if same_structure or too_similar:
@@ -712,7 +530,7 @@ class GeneratorAgent:
                 continue
             records.append({
                 "raw": value,
-                "fingerprint": self._structural_fingerprint(value),
+                "fingerprint": _structural_fingerprint(value),
                 "source": source,
             })
         return records
@@ -798,14 +616,14 @@ class GeneratorAgent:
             return
         records = self._load_xss_generation_history()
         known = {
-            record.get("fingerprint") or self._structural_fingerprint(record.get("raw", ""))
+            record.get("fingerprint") or _structural_fingerprint(record.get("raw", ""))
             for record in records
         }
         for candidate in payloads:
             raw = candidate.raw.strip()
             if not raw:
                 continue
-            fingerprint = self._structural_fingerprint(raw)
+            fingerprint = _structural_fingerprint(raw)
             if fingerprint in known:
                 continue
             records.append({
@@ -821,89 +639,16 @@ class GeneratorAgent:
         candidate: PayloadCandidate,
         history: list[dict[str, str]],
     ) -> Optional[str]:
-        fingerprint = self._structural_fingerprint(candidate.raw)
+        fingerprint = _structural_fingerprint(candidate.raw)
         for index, record in enumerate(reversed(history), start=1):
             old_raw = record.get("raw", "")
-            old_fingerprint = record.get("fingerprint") or self._structural_fingerprint(old_raw)
+            old_fingerprint = record.get("fingerprint") or _structural_fingerprint(old_raw)
             if fingerprint and fingerprint == old_fingerprint:
                 return f"una generazione precedente (voce storica {len(history) - index + 1})"
-            if self._similarity(candidate.raw, old_raw) >= self.config.diversity_similarity_threshold:
+            if _similarity(candidate.raw, old_raw) >= self.config.diversity_similarity_threshold:
                 return f"una generazione precedente (voce storica {len(history) - index + 1})"
         return None
 
-    @staticmethod
-    def _xss_markup_integrity_issues(value: str) -> list[str]:
-        """Respinge markup XSS troncato che il validatore lessicale permissivo può accettare."""
-        if not isinstance(value, str) or not value.strip():
-            return ["Payload XSS vuoto o non testuale."]
-
-        issues: list[str] = []
-        source = value.strip()
-
-        # Scansione quote-aware dei tag: ogni tag iniziato deve arrivare a '>'
-        # fuori da un valore HTML quotato.
-        index = 0
-        while index < len(source):
-            start = source.find("<", index)
-            if start < 0:
-                break
-            if start + 1 >= len(source):
-                break
-            marker = source[start + 1]
-            if marker in "!?":
-                end = source.find(">", start + 2)
-                if end < 0:
-                    issues.append("Dichiarazione/commento HTML incompleto: manca '>'.")
-                    break
-                index = end + 1
-                continue
-            if marker == "/":
-                name_start = start + 2
-            else:
-                name_start = start + 1
-            if name_start >= len(source) or not source[name_start].isalpha():
-                index = start + 1
-                continue
-
-            quote: str | None = None
-            cursor = name_start
-            tag_closed = False
-            while cursor < len(source):
-                char = source[cursor]
-                if quote:
-                    if char == quote:
-                        quote = None
-                elif char in "\"'":
-                    quote = char
-                elif char == ">":
-                    tag_closed = True
-                    break
-                elif char == "<":
-                    issues.append("Markup HTML incompleto: trovato un nuovo '<' prima della chiusura del tag precedente.")
-                    break
-                cursor += 1
-
-            if not tag_closed:
-                if quote:
-                    issues.append("Markup HTML incompleto: valore di attributo con virgolette non chiuse.")
-                else:
-                    issues.append("Markup HTML incompleto: tag iniziato ma privo del carattere finale '>'.")
-                break
-            index = cursor + 1
-
-        # Gli event handler devono avere un valore: ontoggle= da solo non è
-        # un trigger JavaScript completo e non deve raggiungere l'Offuscatore.
-        empty_handler = re.search(
-            r"\bon[a-z][a-z0-9:_-]*\s*=\s*(?=/?\s*>|$)",
-            source,
-            re.IGNORECASE,
-        )
-        if empty_handler:
-            issues.append(
-                f"Event handler HTML incompleto ({empty_handler.group(0).strip()!r}): manca il valore JavaScript."
-            )
-
-        return list(dict.fromkeys(issues))
 
     # ------------------------------------------------------------------
     # XSS: validazione batch + riparazione mirata dei soli respinti.
@@ -928,7 +673,7 @@ class GeneratorAgent:
         # troncato: controlliamo completezza dei tag e dei valori on*= prima
         # di pianificare tecniche o passare il candidato all'Offuscatore.
         for candidate in result.payloads:
-            integrity_issues = self._xss_markup_integrity_issues(candidate.raw)
+            integrity_issues = _xss_markup_integrity_issues(candidate.raw)
             if integrity_issues:
                 issues_by_id.setdefault(candidate.id, []).extend(integrity_issues)
         rejected_ids = [pid for pid in original_order if issues_by_id.get(pid)]
@@ -945,7 +690,7 @@ class GeneratorAgent:
         for payload_id in original_order:
             if payload_id in rejected_ids:
                 continue
-            family = self._xss_primary_tag_family(candidates_by_id[payload_id].raw)
+            family = _xss_primary_tag_family(candidates_by_id[payload_id].raw)
             if family == "unknown":
                 continue
             owners = family_owners.setdefault(family, [])
@@ -1004,11 +749,11 @@ class GeneratorAgent:
                 if value
             )
             avoid_families = {
-                self._xss_primary_tag_family(candidates_by_id[other_id].raw)
+                _xss_primary_tag_family(candidates_by_id[other_id].raw)
                 for other_id in accepted_ids
                 if other_id in candidates_by_id and other_id != payload_id
             }
-            current_family = self._xss_primary_tag_family(current_candidate.raw)
+            current_family = _xss_primary_tag_family(current_candidate.raw)
             if current_family != "unknown":
                 avoid_families.add(current_family)
             historical_family_counts = self._xss_history_tag_counts(history)
@@ -1051,7 +796,7 @@ class GeneratorAgent:
                     assessment = self.payload_validator.validate_payload(
                         payload_id, replacement.raw, result.vuln_type,
                     )
-                    integrity_issues = self._xss_markup_integrity_issues(replacement.raw)
+                    integrity_issues = _xss_markup_integrity_issues(replacement.raw)
                     if integrity_issues:
                         assessment.accepted = False
                         assessment.issues.extend(integrity_issues)
@@ -1097,7 +842,7 @@ class GeneratorAgent:
                             "Non basta cambiare il numero, la stringa o il testo: genera una struttura diversa."
                         )
                     elif family_duplicate_of:
-                        replacement_family = self._xss_primary_tag_family(replacement.raw)
+                        replacement_family = _xss_primary_tag_family(replacement.raw)
                         assessment.accepted = False
                         assessment.issues.append(
                             f"Il tag primario <{replacement_family}> è già usato da {family_duplicate_of} "
@@ -1124,7 +869,7 @@ class GeneratorAgent:
 
                     if replacement.raw.strip() not in {p.strip() for p in avoid_payloads}:
                         avoid_payloads.append(replacement.raw)
-                    replacement_family = self._xss_primary_tag_family(replacement.raw)
+                    replacement_family = _xss_primary_tag_family(replacement.raw)
                     if replacement_family != "unknown":
                         avoid_families.add(replacement_family)
                     current_candidate = replacement
@@ -1182,7 +927,7 @@ class GeneratorAgent:
         # (solo event-handler con argomenti numerici). Qui ricontrolliamo il
         # batch davvero rimasto e, se serve, forziamo la sostituzione di un
         # candidato per recuperare la diversita' strutturale.
-        if self._xss_batch_diversity_issues(list(candidates_by_id.values())):
+        if _xss_batch_diversity_issues(list(candidates_by_id.values())):
             self._enforce_xss_structural_diversity(
                 candidates_by_id=candidates_by_id,
                 original_order=original_order,
@@ -1244,7 +989,7 @@ class GeneratorAgent:
             if value
         )
         avoid_families = {
-            self._xss_primary_tag_family(c.raw)
+            _xss_primary_tag_family(c.raw)
             for pid, c in candidates_by_id.items() if pid != target_id
         }
         avoid_families.discard("unknown")
@@ -1279,7 +1024,7 @@ class GeneratorAgent:
                 assessment = self.payload_validator.validate_payload(
                     target_id, replacement.raw, "xss",
                 )
-                integrity_issues = self._xss_markup_integrity_issues(replacement.raw)
+                integrity_issues = _xss_markup_integrity_issues(replacement.raw)
                 if integrity_issues:
                     assessment.accepted = False
                     assessment.issues.extend(integrity_issues)
@@ -1299,7 +1044,7 @@ class GeneratorAgent:
                 candidate_pool = [
                     c for pid, c in candidates_by_id.items() if pid != target_id
                 ] + [replacement]
-                if assessment.accepted and not self._xss_batch_diversity_issues(candidate_pool):
+                if assessment.accepted and not _xss_batch_diversity_issues(candidate_pool):
                     candidates_by_id[target_id] = replacement
                     logger.info(
                         "Diversita' strutturale XSS forzata con successo: id=%s sostituito "
@@ -1372,7 +1117,7 @@ class GeneratorAgent:
                 if value
             )
             avoid_families = {
-                self._xss_primary_tag_family(c.raw) for c in candidates_by_id.values()
+                _xss_primary_tag_family(c.raw) for c in candidates_by_id.values()
             }
             avoid_families.discard("unknown")
             avoid_families.update(
@@ -1416,7 +1161,7 @@ class GeneratorAgent:
                     assessment = self.payload_validator.validate_payload(
                         new_id, candidate.raw, "xss",
                     )
-                    integrity_issues = self._xss_markup_integrity_issues(candidate.raw)
+                    integrity_issues = _xss_markup_integrity_issues(candidate.raw)
                     if integrity_issues:
                         assessment.accepted = False
                         assessment.issues.extend(integrity_issues)
@@ -1456,7 +1201,7 @@ class GeneratorAgent:
                             f"Questo payload/famiglia e' gia' comparso in {historical_duplicate}."
                         )
                     elif family_duplicate_of:
-                        replacement_family = self._xss_primary_tag_family(candidate.raw)
+                        replacement_family = _xss_primary_tag_family(candidate.raw)
                         assessment.accepted = False
                         assessment.issues.append(
                             f"Il tag primario <{replacement_family}> e' gia' usato da {family_duplicate_of} nel batch."
@@ -1481,7 +1226,7 @@ class GeneratorAgent:
 
                     if candidate.raw.strip() not in {p.strip() for p in avoid_payloads}:
                         avoid_payloads.append(candidate.raw)
-                    candidate_family = self._xss_primary_tag_family(candidate.raw)
+                    candidate_family = _xss_primary_tag_family(candidate.raw)
                     if candidate_family != "unknown":
                         avoid_families.add(candidate_family)
                     placeholder = candidate
@@ -1814,9 +1559,6 @@ Non aggiungere testo fuori dal JSON.
             {"role": "user", "content": user_prompt},
         ]
 
-    @staticmethod
-    def _normalize_for_duplicate_check(value: str) -> str:
-        return re.sub(r"\s+", " ", value.strip()).casefold()
 
     def _find_duplicate_id(
         self,
@@ -1825,13 +1567,13 @@ Non aggiungere testo fuori dal JSON.
         *,
         excluded_id: str,
     ) -> Optional[str]:
-        normalized = self._normalize_for_duplicate_check(candidate.raw)
+        normalized = _normalize_for_duplicate_check(candidate.raw)
         if not normalized:
             return None
         for other_id, other in candidates_by_id.items():
             if other_id == excluded_id:
                 continue
-            if self._normalize_for_duplicate_check(other.raw) == normalized:
+            if _normalize_for_duplicate_check(other.raw) == normalized:
                 return other_id
         return None
 
