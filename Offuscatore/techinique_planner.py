@@ -1,9 +1,9 @@
 """Pianifica tecniche applicabili per XSS, SQLi e command injection.
 
-La pianificazione è comune a tutte le vulnerabilità. Le tecniche candidabili
-sono però specifiche del tipo di input e del contesto: in SQLi, per default,
-si propone soltanto case-mixing. Encoding non è generico: richiede un decoder
-applicativo verificato e non viene dedotto dalla semplice presenza di simboli.
+La pianificazione è comune, ma le tecniche candidabili dipendono dal tipo di
+input e dalla struttura del payload. In questa build l'offuscamento SQLi è
+disattivato. Per XSS, encoding viene proposto solo in un event-handler HTML,
+dove le character reference vengono risolte dal parser prima del codice JS.
 """
 
 from __future__ import annotations
@@ -19,7 +19,18 @@ TECHNIQUES: tuple[str, ...] = (
     "template-literal",
     "concatenation",
 )
-TECHNIQUE_APPLICATION_ORDER: tuple[str, ...] = TECHNIQUES
+TECHNIQUE_APPLICATION_ORDER: tuple[str, ...] = (
+    "case-mixing",
+    "attribute-usage",
+    # concatenation/template-literal PRIMA di encoding: entrambe cercano un
+    # apice o un backtick letterale per individuare la stringa da spezzare.
+    # Se encoding gira per primo e (per errore del modello) codifica proprio
+    # quell'apice, concatenation/template-literal non trovano più nulla da
+    # trasformare e falliscono sistematicamente nei cicli di riparazione.
+    "concatenation",
+    "template-literal",
+    "encoding",
+)
 
 _ALIASES = {
     "case mixing": "case-mixing",
@@ -32,12 +43,15 @@ _ALIASES = {
     "string-concatenation": "concatenation",
 }
 
-_XSS_EVENT_RE = re.compile(r"\bon[a-z]{3,}\s*=", re.IGNORECASE)
-_XSS_JS_STRING_RE = re.compile(r"(?:'[^'\n]*'|\"[^\"\n]*\")")
-_SQL_KEYWORD_RE = re.compile(
-    r"\b(and|or|not|is|null|like|between|in|where|select|case|when|then|else|end)\b",
+_XSS_EVENT_HANDLER_RE = re.compile(
+    r"\bon[a-z][a-z0-9_-]*\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
     re.IGNORECASE,
 )
+_XSS_SCRIPT_BODY_RE = re.compile(
+    r"<\s*script\b[^>]*>(.*?)</\s*script\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_XSS_JS_STRING_RE = re.compile(r"(?:'[^'\n]*'|\"[^\"\n]*\")")
 _CMD_SEPARATOR_RE = re.compile(r"(?:&&|\|\||[;&|`$])")
 
 
@@ -52,98 +66,64 @@ def _get(payload: Any, name: str, default: Any = None) -> Any:
     return getattr(payload, name, default)
 
 
-def _mask_sql_literals_and_comments(value: str) -> str:
-    """Maschera letterali/commenti per non scegliere case-mixing sul testo."""
-    out: list[str] = []
-    i = 0
-    state = "code"
-    quote = ""
-    while i < len(value):
-        ch = value[i]
-        nxt = value[i + 1] if i + 1 < len(value) else ""
-        if state == "code":
-            if value.startswith("--", i):
-                state = "line"
-                out.append(" ")
-                i += 2
-            elif value.startswith("/*", i):
-                state = "block"
-                out.append(" ")
-                i += 2
-            elif ch == "#":
-                state = "line"
-                out.append(" ")
-                i += 1
-            elif ch in "'\"`":
-                state = "quote"
-                quote = ch
-                out.append(" ")
-                i += 1
-            else:
-                out.append(ch)
-                i += 1
-        elif state == "quote":
-            if ch == "\\" and i + 1 < len(value):
-                i += 2
-            elif ch == quote:
-                if nxt == quote:
-                    i += 2
-                else:
-                    state = "code"
-                    i += 1
-            else:
-                i += 1
-        elif state == "line":
-            if ch in "\r\n":
-                state = "code"
-                out.append(" ")
-            i += 1
-        elif state == "block":
-            if value.startswith("*/", i):
-                state = "code"
-                i += 2
-            else:
-                i += 1
-    return "".join(out)
-
-
 def applicable_techniques(payload: Any, vuln_type: str = "xss") -> list[str]:
+    """Restituisce le tecniche compatibili con la struttura del candidato.
+
+    Per XSS, encoding è candidabile quando il valore è dentro un attributo
+    event-handler: in quel punto il parser HTML risolve le character reference
+    prima che il codice JavaScript dell'handler venga interpretato. Non viene
+    invece proposto per il corpo di <script>, dove le entità HTML non vengono
+    decodificate come codice JavaScript.
+    """
     raw = str(_get(payload, "raw", ""))
     kind = str(vuln_type).strip().lower()
     result: list[str] = []
 
-    # Una query parametrizzata è un artefatto SQL da consegnare/integrare, non
-    # un payload da offuscare. Manteniamo il passaggio nel planner comune, ma
-    # non inventiamo trasformazioni cosmetiche prive di utilità difensiva.
-    artifact_type = str(_get(payload, "artifact_type", "input_value"))
-    if artifact_type == "sql_statement":
-        return []
-    if artifact_type == "sql_test_case":
-        # I casi di test sono query SELECT parametrizzate; il solo case-mixing
-        # delle keyword SQL è una trasformazione cosmetica e semantics-preserving.
-        return ["case-mixing"] if _SQL_KEYWORD_RE.search(raw) else []
-
     if kind == "xss":
-        if re.search(r"<[A-Za-z][^>]*>", raw):
+        has_html_tag = bool(re.search(r"<[A-Za-z][^>]*>", raw))
+        event_matches = list(_XSS_EVENT_HANDLER_RE.finditer(raw))
+
+        if has_html_tag:
             result.append("case-mixing")
-        if _XSS_EVENT_RE.search(raw) or re.search(r"\b(src|href|style|data)\s*=", raw, re.I):
+
+        # La conversione script -> handler è valutabile solo partendo da
+        # uno script inline; un payload che usa già un handler non è una
+        # candidata per attribute-usage.
+        if re.search(r"<\s*script\b", raw, re.IGNORECASE):
             result.append("attribute-usage")
-        if re.search(r"&(?:#\d+|#x[0-9a-f]+|lt|gt|quot|amp);|%[0-9a-f]{2}", raw, re.I):
+
+        # Le character reference HTML dentro un valore di event-handler
+        # vengono risolte dal parser HTML prima dell'esecuzione dell'handler.
+        if event_matches:
             result.append("encoding")
-        if "${" in raw or _XSS_JS_STRING_RE.search(raw):
-            result.extend(["template-literal", "concatenation"])
+
+        # Le virgolette di href/title/src non sono stringhe JavaScript.
+        # Le stringhe vengono cercate solo nel corpo di uno script o negli
+        # event handler effettivamente presenti.
+        js_fragments: list[str] = []
+        for match in event_matches:
+            js_fragments.append(next((part for part in match.groups() if part is not None), ""))
+        js_fragments.extend(match.group(1) for match in _XSS_SCRIPT_BODY_RE.finditer(raw))
+        js_string_matches = [
+            match
+            for fragment in js_fragments
+            for match in _XSS_JS_STRING_RE.finditer(fragment)
+        ]
+        if js_string_matches:
+            result.append("template-literal")
+        # La concatenazione richiede almeno due caratteri nel letterale, così
+        # il planner non assegna una tecnica che il fallback non può dividere.
+        if any(len(match.group(0)) >= 4 for match in js_string_matches):
+            result.append("concatenation")
 
     elif kind in {"sqli", "sql-injection", "sql_injection"}:
-        sql_code = _mask_sql_literals_and_comments(raw)
-        # Senza un decoder verificato non candidiamo encoding per SQLi.
-        if _SQL_KEYWORD_RE.search(sql_code):
-            result.append("case-mixing")
+        # L'offuscamento SQLi resta disattivato in questa build.
+        return []
 
     elif kind in {"cmd_injection", "command-injection", "command_injection"}:
         if _CMD_SEPARATOR_RE.search(raw):
             result.append("encoding")
 
-    # Rimuove duplicati e mantiene l'ordine canonico.
     selected = set(result)
     return [name for name in TECHNIQUES if name in selected]
 
@@ -154,6 +134,13 @@ def build_technique_plan(
     seed: int | None = None,
     vuln_type: str = "xss",
 ) -> dict[str, list[str]]:
+    """Costruisce un piano multi-tecnica con copertura delle candidate.
+
+    Ogni payload riceve fino a due tecniche di base quando ne supporta almeno
+    due. Il passaggio di copertura distribuisce poi tutte le tecniche candidate
+    nel batch; un terzo passaggio può aggiungere una combinazione extra.
+    Nessuna tecnica viene assegnata se non è stata classificata applicabile.
+    """
     items = list(payloads)
     ids = [str(_get(item, "id", "")) for item in items]
     if any(not value for value in ids):
@@ -177,16 +164,16 @@ def build_technique_plan(
         available_by_id[payload_id] = [name for name in TECHNIQUES if name in canonical]
 
     plan: dict[str, list[str]] = {payload_id: [] for payload_id in ids}
-    ids_shuffled = list(ids)
-    rng.shuffle(ids_shuffled)
 
-    # Prima distribuisce almeno una tecnica applicabile a ogni payload.
-    for payload_id in ids_shuffled:
-        available = available_by_id[payload_id]
-        if available:
-            plan[payload_id] = [rng.choice(available)]
+    # Assegna due tecniche iniziali quando il payload ne supporta almeno due.
+    # La selezione casuale evita che ogni esecuzione produca sempre la stessa
+    # combinazione, mentre il passo successivo garantisce la copertura del batch.
+    for payload_id in ids:
+        available = list(available_by_id[payload_id])
+        rng.shuffle(available)
+        count = min(2, len(available))
+        plan[payload_id] = available[:count]
 
-    # Poi copre, quando possibile, tutte le tecniche che almeno un payload supporta.
     all_candidates = [
         name for name in TECHNIQUES
         if any(name in available_by_id[payload_id] for payload_id in ids)
@@ -196,21 +183,27 @@ def build_technique_plan(
             continue
         eligible = [pid for pid in ids if technique in available_by_id[pid]]
         if eligible:
-            chosen = min(eligible, key=lambda pid: len(plan[pid]))
+            chosen = min(eligible, key=lambda pid: (len(plan[pid]), ids.index(pid)))
             plan[chosen].append(technique)
 
-    # Un piccolo numero di combinazioni aggiuntive, limitate alle candidate
-    # reali del payload. Non si forza mai una tecnica non applicabile.
+    # Aggiunge al massimo una terza tecnica per payload, senza superare
+    # l'insieme di quelle candidate per il relativo contesto.
     for payload_id in ids:
         available = available_by_id[payload_id]
-        if len(available) < 2:
-            continue
         remaining = [name for name in available if name not in plan[payload_id]]
-        rng.shuffle(remaining)
-        if remaining and rng.random() < 0.35:
-            plan[payload_id].append(remaining[0])
+        if remaining and len(plan[payload_id]) < 3 and rng.random() < 0.5:
+            plan[payload_id].append(rng.choice(remaining))
 
     return {
         payload_id: [name for name in TECHNIQUES if name in selected]
         for payload_id, selected in plan.items()
     }
+
+
+__all__ = [
+    "TECHNIQUES",
+    "TECHNIQUE_APPLICATION_ORDER",
+    "normalise_technique_name",
+    "applicable_techniques",
+    "build_technique_plan",
+]

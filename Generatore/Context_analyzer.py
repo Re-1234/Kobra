@@ -64,8 +64,10 @@ def analyze_application_context(description: str) -> ContextAnalysis:
     missing: list[str] = []
 
     username_terms = (
-        r"\busername\b", r"\buser\s*name\b", r"\bnome\s*utente\b",
-        r"\bnome\s*user\b", r"\butente\b", r"\blogin\b",
+        r"\busername\b", r"\buser\s*name\b", r"\buser\s*id\b",
+        r"\bnome\s*utente\b", r"\bnome\s*dell[’']?utente\b",
+        r"\bnome\s*user\b", r"\bidentificativo\s*(?:utente|user)\b",
+        r"\baccount\s*(?:name|id)?\b", r"\butente\b",
     )
     password_terms = (r"\bpassword\b", r"\bpasswd\b", r"\bparola\s*d[’']ordine\b")
     email_terms = (r"\be-?mail\b", r"\bindirizzo\s*di\s*posta\b")

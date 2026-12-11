@@ -8,7 +8,6 @@ from typing import Any, Optional
 
 from Generatore.sql_validator import DBMS_PROFILES, SQLiValidator, normalize_dbms
 from Report.payload_quality import assess_xss_payload
-from Generatore.Context_analyzer import analyze_application_context
 
 
 def _get(obj: Any, name: str, default: Any = None) -> Any:
@@ -58,14 +57,12 @@ def _write_sqli_assessment(
     dbms: str,
     context_hint: str,
     label: str,
-    query_template: str = "",
 ) -> None:
     assessment = validator.validate_payload(
         payload_id=payload_id,
         value=value,
         dbms=dbms,
         context_hint=context_hint,
-        query_template=query_template,
     )
     lines.append(f"Controllo statico {label}: {assessment.status}")
     for issue in assessment.issues:
@@ -93,16 +90,13 @@ def write_result_report(
     vuln_type = str(_get(generation_result, "vuln_type", "n/d"))
     model = str(_get(generation_result, "model", "n/d"))
     generated_payloads = _get(generation_result, "payloads", []) or []
-    sql_artifact_mode = (
-        vuln_type.lower() in {"sqli", "sql-injection", "sql_injection"}
-        and any(_get(item, "artifact_type", "input_value") in {"sql_statement", "sql_test_case"} for item in generated_payloads)
-    )
     transformed_items = _get(obfuscation_result, "items", []) or [] if obfuscation_result is not None else []
     plan = technique_plan or {}
     candidates = candidate_techniques or {}
     dbms_errors = _get(generation_result, "dbms_errors", {}) or {}
-    failure_reasons = _get(obfuscation_result, "failure_reasons", {}) or {} if obfuscation_result is not None else {}
     candidate_errors = _get(generation_result, "candidate_errors", {}) or {}
+    context_analysis = _get(generation_result, "context_analysis", {}) or {}
+    failure_reasons = _get(obfuscation_result, "failure_reasons", {}) or {} if obfuscation_result is not None else {}
 
     transformed_by_id = {
         str(_get(item, "original_id", _get(item, "id", ""))): item
@@ -122,10 +116,9 @@ def write_result_report(
         f"Data esecuzione: {datetime.now().astimezone().isoformat(timespec='seconds')}",
         f"Tipo vulnerabilita': {vuln_type}",
         f"Modello generatore: {model}",
-        f"Artefatti SQL generati: {len(generated_payloads)}" if sql_artifact_mode else f"Payload generati: {len(generated_payloads)}",
+        f"Payload generati: {len(generated_payloads)}",
         f"Varianti ottenute: {len(transformed_items)}",
-        (f"Template applicativi mantenuti: {sum(1 for item in generated_payloads if _get(item, 'artifact_type', '') == 'sql_statement')}" if sql_artifact_mode else f"Payload senza variante: {len(skipped_ids)}"),
-        (f"Casi di test senza variante: {sum(1 for item in generated_payloads if _get(item, 'artifact_type', '') == 'sql_test_case' and str(_get(item, 'id', '')) not in transformed_by_id)}" if sql_artifact_mode else ""),
+        f"Payload senza variante: {len(skipped_ids)}",
         f"Candidati scartati dopo validazione/riparazione: {len(candidate_errors)}",
         "",
     ]
@@ -138,32 +131,33 @@ def write_result_report(
         ])
     elif vuln_type.lower() in {"sqli", "sql-injection", "sql_injection"}:
         requested_dbms = _display(_get(generation_result, "dbms", "all"), "all")
-        supplied_context = str(_get(generation_result, "context", "") or "<non fornito>")
-        has_query_template = supplied_context.count("__KOBRA_INPUT__") == 1
         lines.extend([
             f"Profili DBMS richiesti: {requested_dbms}",
-            "Query SQL di laboratorio:" if has_query_template else "Descrizione del contesto applicativo:",
-            supplied_context,
-            "Modalità di validazione: query concreta (parser SQL)" if has_query_template else
-            ("Modalità di generazione: template SQL e casi diagnostici parametrizzati" if sql_artifact_mode else
-             "Modalità di validazione: descrittiva (analisi euristiche; query reale non fornita)"),
-            "NOTA: i controlli sono statici e non eseguono query sul DBMS reale.",
-            ("Gli artefatti sono query parametrizzate e casi diagnostici difensivi: non sono payload per aggirare l'autenticazione e non dimostrano la vulnerabilità." if sql_artifact_mode else
-             "In modalità descrittiva non è possibile confermare il comportamento della query effettiva o la presenza di una vulnerabilità."),
+            "NOTA: i controlli SQLi sono statici e preliminari. Non eseguono query e non",
+            "dimostrano la vulnerabilità. La compatibilità effettiva dipende dalla query",
+            "che incorpora l'input, dal driver, dal DBMS e dal contesto applicativo reale.",
+            "I candidati generati sono frammenti da verificare esclusivamente in un laboratorio.",
+            "L'offuscamento SQLi è disattivato: non vengono prodotte varianti testuali di elusione filtri.",
             "",
         ])
-        if not has_query_template:
-            context_analysis = analyze_application_context(supplied_context)
-            lines.extend([
-                "ANALISI STRUTTURATA DEL CONTESTO (euristica):",
-                context_analysis.to_prompt_text(),
-                "",
-                ("In modalità descrittiva vengono generati template applicativi e casi diagnostici SQL parametrizzati; non vengono generati input offensivi." if sql_artifact_mode else
-                 "In modalità descrittiva i valori ordinari sono dati di test, non payload SQLi."),
-                "I nomi di tabelle/colonne sono assunzioni esplicite e vanno adattati allo schema reale." if sql_artifact_mode else
-                "La descrizione non consente di inferire query o schema reali.",
-                "",
-            ])
+        if context_analysis:
+            lines.extend(["ANALISI STRUTTURATA DEL CONTESTO (euristica):"])
+            lines.append(f"Tipo applicazione: {_display(context_analysis.get('application_type'))}")
+            lines.append(f"Operazione: {_display(context_analysis.get('operation'))}")
+            field_items = context_analysis.get("fields", []) or []
+            field_text = ", ".join(
+                f"{item.get('name')} ({item.get('data_type')})" for item in field_items
+                if isinstance(item, dict)
+            )
+            lines.append(f"Campi riconosciuti: {field_text or 'nessuno identificato'}")
+            lines.append(f"Contesto database: {_display(context_analysis.get('database_context'))}")
+            lines.append(f"Struttura query: {_display(context_analysis.get('query_structure'))}")
+            lines.append(f"Confidenza analisi: {_display(context_analysis.get('confidence'))}")
+            for title, key in (("Fatti esplicitamente menzionati", "facts"), ("Ipotesi da non trattare come fatti", "assumptions"), ("Informazioni mancanti", "missing_information")):
+                lines.append(title + ":")
+                values = context_analysis.get(key, []) or []
+                lines.extend(f"  - {value}" for value in values)
+            lines.append("")
 
     if dbms_errors:
         lines.append("PROFILI DBMS NON GENERATI:")
@@ -174,13 +168,8 @@ def write_result_report(
     if vuln_type.lower() in {"sqli", "sql-injection", "sql_injection"}:
         validator = SQLiValidator()
         requested_dbms = normalize_dbms(_get(generation_result, "dbms", "all"))
-        if requested_dbms == "all":
-            profiles_to_show = list(DBMS_PROFILES)
-        else:
-            profiles_to_show = [requested_dbms]
-
-        # Preinizializza i gruppi: un DBMS senza candidati deve comunque apparire.
-        groups: dict[str, list[Any]] = {profile: [] for profile in profiles_to_show}
+        initial_profiles = list(DBMS_PROFILES) if requested_dbms == "all" else [requested_dbms]
+        groups: dict[str, list[Any]] = {profile: [] for profile in initial_profiles}
         for payload in generated_payloads:
             profile = normalize_dbms(_get(payload, "dbms", "unknown"))
             if profile == "all":
@@ -203,25 +192,23 @@ def write_result_report(
                 for payload in profile_payloads
                 if str(_get(payload, "id", "")) not in transformed_by_id
             ]
+            profile_candidate_errors = {
+                key: value for key, value in candidate_errors.items()
+                if str(key).startswith(profile + "_")
+            }
             lines.extend([
                 "-" * 78,
                 f"DBMS: {profile.upper()}",
-                f"Artefatti SQL generati: {len(profile_payloads)}" if sql_artifact_mode else f"Payload generati: {len(profile_payloads)}",
+                f"Payload generati e validati: {len(profile_payloads)}",
                 f"Varianti ottenute: {len(profile_items)}",
-                (f"Template mantenuti: {sum(1 for item in profile_payloads if _get(item, 'artifact_type', '') == 'sql_statement')}" if sql_artifact_mode else f"Payload senza variante: {len(profile_skipped)}"),
-                (f"Casi di test senza variante: {sum(1 for item in profile_payloads if _get(item, 'artifact_type', '') == 'sql_test_case' and str(_get(item, 'id', '')) not in transformed_by_id)}" if sql_artifact_mode else ""),
-                f"Candidati scartati: {sum(1 for candidate_id in candidate_errors if candidate_id.startswith(profile + '_'))}",
+                f"Payload senza variante: {len(profile_skipped)}",
+                f"Candidati esclusi dopo riparazione: {len(profile_candidate_errors)}",
+                "",
             ])
-            if profile in dbms_errors:
-                lines.append(f"ERRORE PROFILO: {dbms_errors[profile]}")
-            profile_candidate_errors = [
-                (candidate_id, reason)
-                for candidate_id, reason in sorted(candidate_errors.items())
-                if candidate_id.startswith(profile + "_")
-            ]
-            for candidate_id, reason in profile_candidate_errors:
-                lines.append(f"CANDIDATO SCARTATO [{candidate_id}]: {reason}")
-            lines.append("")
+            for failed_id, reason in sorted(profile_candidate_errors.items()):
+                lines.append(f"CANDIDATO ESCLUSO [{failed_id}]: {reason}")
+            if profile_candidate_errors:
+                lines.append("")
 
             for index, payload in enumerate(profile_payloads, start=1):
                 payload_id = str(_get(payload, "id", f"{profile}_p{index}"))
@@ -242,39 +229,17 @@ def write_result_report(
                     f"Contesto dichiarato: {context_hint or 'non specificato'}",
                     f"Tecniche candidate: {', '.join(candidate_list) if candidate_list else 'n/d'}",
                     f"Tecniche pianificate: {', '.join(requested) if requested else 'n/d'}",
-                    ("TEMPLATE SQL APPLICATIVO:" if _get(payload, "artifact_type", "input_value") == "sql_statement" else
-                     "QUERY SQL DI TEST DI ROBUSTEZZA:" if _get(payload, "artifact_type", "input_value") == "sql_test_case" else
-                     "INPUT DI TEST GENERATO:"),
+                    "PAYLOAD GENERATO:",
                     raw or "<vuoto>",
                 ])
-                metadata = _get(payload, "metadata", {}) or {}
-                if _get(payload, "artifact_type", "input_value") == "sql_test_case":
-                    lines.extend([
-                        f"Test: {_display(metadata.get('test_name'))}",
-                        f"Scopo: {_display(metadata.get('purpose'))}",
-                        f"Parametri bind: {metadata.get('parameters', {})}",
-                        f"Comportamento atteso: {_display(metadata.get('expected_behavior'))}",
-                    ])
                 _write_sqli_assessment(
-                    lines,
-                    validator,
-                    payload_id,
-                    raw,
-                    profile,
-                    context_hint,
-                    "originale",
-                    query_template=str(_get(generation_result, "context", "") or ""),
+                    lines, validator, payload_id, raw, profile, context_hint, "originale"
                 )
 
                 if item is None:
-                    is_sql_template = _get(payload, "artifact_type", "input_value") == "sql_statement"
-                    reason = (
-                        "La query parametrizzata applicativa viene mantenuta come codice SQL; l'offuscamento non è applicabile al template."
-                        if is_sql_template else
-                        failure_reasons.get(payload_id, "il payload non compare tra gli output validati dell'Offuscatore.")
-                    )
+                    reason = failure_reasons.get(payload_id, "il payload non compare tra gli output validati dell'Offuscatore.")
                     lines.extend([
-                        "STATO OFFUSCAMENTO: NON APPLICABILE (TEMPLATE SQL)" if is_sql_template else "STATO OFFUSCAMENTO: NESSUNA VARIANTE OTTENUTA",
+                        "STATO OFFUSCAMENTO: NESSUNA VARIANTE OTTENUTA",
                         f"Tecniche pianificate: {', '.join(requested) if requested else 'n/d'}",
                         f"Motivo: {reason}",
                         "",
@@ -288,19 +253,15 @@ def write_result_report(
                     f"Tecniche richieste: {', '.join(requested) if requested else 'n/d'}",
                     f"Tecniche rilevate: {', '.join(detected) if detected else 'nessuna'}",
                     f"Tecniche non rilevate: {', '.join(failed) if failed else 'nessuna'}",
+                    f"Origine trasformazione: {_get(item, 'transformation_source', 'llm')}",
                     "PAYLOAD TRASFORMATO:",
                     transformed or "<vuoto>",
                     f"Esito euristico tecniche: {'PARZIALE' if failed else 'COERENTE'}",
                 ])
+                if failure_reasons.get(payload_id):
+                    lines.append(f"Dettagli passaggi non riusciti: {failure_reasons[payload_id]}")
                 _write_sqli_assessment(
-                    lines,
-                    validator,
-                    payload_id,
-                    transformed,
-                    profile,
-                    context_hint,
-                    "trasformato",
-                    query_template=str(_get(generation_result, "context", "") or ""),
+                    lines, validator, payload_id, transformed, profile, context_hint, "trasformato"
                 )
                 lines.append("")
 
@@ -313,29 +274,29 @@ def write_result_report(
         for profile in ordered_profiles:
             ids = [str(_get(payload, "id", "")) for payload in groups[profile]]
             profile_variants = sum(1 for payload_id in ids if payload_id in transformed_by_id)
-            if sql_artifact_mode:
-                profile_items = groups[profile]
-                template_count = sum(1 for payload in profile_items if _get(payload, "artifact_type", "") == "sql_statement")
-                test_cases = [payload for payload in profile_items if _get(payload, "artifact_type", "") == "sql_test_case"]
-                test_without_variant = sum(
-                    1 for payload in test_cases
-                    if str(_get(payload, "id", "")) not in transformed_by_id
-                )
-                lines.append(
-                    f"{profile.upper()}: artefatti={len(ids)}, template={template_count}, "
-                    f"casi_test={len(test_cases)}, varianti={profile_variants}, "
-                    f"casi_test_senza_variante={test_without_variant}"
-                )
-            else:
-                lines.append(
-                    f"{profile.upper()}: generati={len(ids)}, varianti={profile_variants}, "
-                    f"senza_variante={len(ids) - profile_variants}"
-                )
+            lines.append(
+                f"{profile.upper()}: generati={len(ids)}, varianti={profile_variants}, "
+                f"senza_variante={len(ids) - profile_variants}"
+            )
         if dbms_errors:
             lines.append("Profili non generati: " + ", ".join(sorted(dbms_errors)))
+        if candidate_errors:
+            lines.append("Candidati esclusi dopo validazione/riparazione:")
+            for failed_id, reason in sorted(candidate_errors.items()):
+                lines.append(f"  - {failed_id}: {reason}")
 
     else:
         # Report storico per XSS e Command Injection.
+        if candidate_errors:
+            lines.extend([
+                "-" * 78,
+                "CANDIDATI SCARTATI DAL GENERATORE (prima dell'Offuscamento):",
+            ])
+            for failed_id, reason in sorted(candidate_errors.items()):
+                lines.append(f"  [{failed_id}] NON GENERATO")
+                lines.append(f"  Motivo: {reason}")
+            lines.append("")
+
         for index, payload in enumerate(generated_payloads, start=1):
             payload_id = str(_get(payload, "id", f"p{index}"))
             raw = str(_get(payload, "raw", ""))
@@ -374,10 +335,13 @@ def write_result_report(
                 f"Tecniche richieste: {', '.join(requested) if requested else 'n/d'}",
                 f"Tecniche rilevate: {', '.join(detected) if detected else 'nessuna'}",
                 f"Tecniche non rilevate: {', '.join(failed) if failed else 'nessuna'}",
+                f"Origine trasformazione: {_get(item, 'transformation_source', 'llm')}",
                 "PAYLOAD TRASFORMATO:",
                 transformed or "<vuoto>",
                 f"Esito euristico tecniche: {'PARZIALE' if failed else 'COERENTE'}",
             ])
+            if failure_reasons.get(payload_id):
+                lines.append(f"Dettagli passaggi non riusciti: {failure_reasons[payload_id]}")
             if vuln_type.lower() == "xss":
                 _write_xss_assessment(lines, transformed, "trasformato")
             lines.append("")
@@ -387,8 +351,7 @@ def write_result_report(
         "=" * 78,
         "RIEPILOGO",
         "=" * 78,
-        (f"ID casi di test SQL senza variante: {', '.join(str(_get(item, 'id', '')) for item in generated_payloads if _get(item, 'artifact_type', '') == 'sql_test_case' and str(_get(item, 'id', '')) not in transformed_by_id) or 'nessuno'}" if sql_artifact_mode else
-         f"ID senza variante: {', '.join(skipped_ids) if skipped_ids else 'nessuno'}"),
+        f"ID senza variante: {', '.join(skipped_ids) if skipped_ids else 'nessuno'}",
     ])
 
     all_detected = sorted({
@@ -399,10 +362,6 @@ def write_result_report(
     lines.append(
         f"Copertura tecniche rilevate: {', '.join(all_detected) if all_detected else 'nessuna'}"
     )
-    if candidate_errors:
-        lines.append("Candidati esclusi in generazione:")
-        for candidate_id, reason in sorted(candidate_errors.items()):
-            lines.append(f"  - {candidate_id}: {reason}")
     lines.append("")
 
     output.write_text("\n".join(lines), encoding="utf-8")

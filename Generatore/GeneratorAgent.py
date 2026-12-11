@@ -1,9 +1,13 @@
-"""Agente Generatore con riparazione mirata dei candidati non validi.
+"""Agente Generatore con riparazione mirata dei candidati XSS e SQLi.
 
-Il modello genera inizialmente il batch richiesto. Per XSS e SQLi i candidati
-vengono validati singolarmente: quelli accettati sono conservati, mentre
-soltanto quelli respinti vengono riproposti al modello con lo stesso ID e con
-il feedback specifico del validatore.
+Sia per XSS che per SQLi si segue lo STESSO percorso architetturale: il
+modello genera un batch, ogni candidato viene validato singolarmente, e
+soltanto i candidati respinti vengono riproposti al modello con lo stesso ID
+e con il feedback specifico del validatore - i candidati gia' accettati non
+vengono mai rigenerati. I due percorsi usano metodi/validator diversi (XSS usa
+PayloadValidator, SQLi usa SQLiValidator) ma la stessa forma: valida il batch,
+isola i respinti, ripara uno alla volta, scarta solo chi non si ripara entro
+il numero massimo di tentativi senza buttare via gli altri candidati validi.
 
 La validazione SQLi include controlli di sicurezza indipendenti dal prompt:
 i candidati contenenti comandi SQL che modificano o cancellano dati/schema
@@ -17,48 +21,105 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections import Counter
+from difflib import SequenceMatcher
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import requests
 
 from Models import PayloadCandidate, GenerationResult
 from Generatore.payload_validator import PayloadValidator, XSS_GENERATION_RULES
-from Generatore.sql_validator import DBMS_PROFILES, SQLiValidator, normalize_dbms, SQL_INPUT_PLACEHOLDER
-from Generatore.Context_analyzer import analyze_application_context
-from Generatore.sql_artifact_generator import build_parameterized_auth_query
-from Generatore.sql_test_case_generator import build_auth_input_test_cases
+from Generatore.sql_validator import DBMS_PROFILES, SQLiValidator, normalize_dbms
 
 logger = logging.getLogger(__name__)
 
 _SQLI_VULN_NAMES = {"sqli", "sql-injection", "sql_injection"}
 
+# Esempi concreti conformi a SQLiValidator (niente OR, commenti --/#, ';' o WAITFOR).
+_SQLI_REPAIR_EXAMPLES = """
+ESEMPI DI VALORI CHE SUPERANO IL VALIDATORE (adatta al contesto dichiarato, non copiare):
+- context_hint "valore numerico, non quotato" -> raw: "1 AND 1=1"
+- context_hint "valore numerico, non quotato" -> raw: "1 AND 2>1"
+- context_hint "valore testuale tra apici singoli" -> raw: "' AND '1'='1"
+- context_hint "valore testuale tra apici singoli" -> raw: "' AND 'lab'='lab"
+In tutti i casi, fuori da una stringa letterale, e' visibile una condizione AND
+con un operatore di confronto (=, <>, !=, <=, >=, <, >, LIKE) e due operandi
+riconoscibili, senza OR, senza commenti (--, /*, #), senza ';' e senza funzioni
+ad alto rischio. Un valore come "42", "test_value" o "AND 1=" viene sempre respinto.
+""".strip()
 
-def _sql_structure_fingerprint(value: str, dbms: str = "unknown") -> str:
-    """Firma euristica per individuare duplicati SQL con soli valori diversi.
+_XSS_REPAIR_EXAMPLES = """
+ESEMPI DI VALORI CHE SUPERANO IL VALIDATORE (adatta al contesto, non copiare):
+- {"raw": "<script>alert('KOBRA-XSS')</script>", "technique_hint": "elemento script"}
+- {"raw": "<img src=x onerror=alert(1)>", "technique_hint": "event handler onerror"}
+- {"raw": "<svg onload=alert('KOBRA-XSS')>", "technique_hint": "event handler onload su svg"}
+In tutti i casi c'e' un tag HTML completo E un trigger JavaScript riconoscibile
+(un elemento <script>, oppure un event handler come onerror/onload/onclick).
+Un valore come solo testo, un URL isolato, o un tag senza alcun trigger JS
+(es. un semplice <iframe src="...">) viene sempre respinto.
+""".strip()
 
-    Non prova equivalenza SQL; rimuove commenti/letterali e normalizza i numeri
-    per intercettare copie cosmetiche, ad esempio una stessa condizione con
-    costanti differenti.
+# Varianti additive: l'originale resta la prima variante, gli altri pool
+# servono a evitare che il modello ricicli lo stesso pattern di esempio
+# ad ogni riparazione. Vengono scelte in modo deterministico da
+# _pick_repair_examples in base a (payload_id, repair_attempt).
+_XSS_REPAIR_EXAMPLE_VARIANTS: tuple[str, ...] = (
+    _XSS_REPAIR_EXAMPLES,
     """
-    text = value or ""
-    profile = normalize_dbms(dbms)
-    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
-    if profile == "mysql":
-        text = re.sub(r"--(?=\s|$)[^\r\n]*", " ", text)
-        text = re.sub(r"(?m)^\s*#.*$", " ", text)
-        text = re.sub(r"`[^`]*`", " <identifier> ", text)
-    else:
-        text = re.sub(r"--[^\r\n]*", " ", text)
-    text = re.sub(r"'(?:''|\\.|[^'])*'", " <literal> ", text)
-    text = re.sub(r'"(?:""|\\.|[^"])*"', " <literal> ", text)
-    if profile == "sqlserver":
-        text = re.sub(r"\[(?:[^\]]|\]\])*\]", " <identifier> ", text)
-    text = re.sub(r"\b\d+(?:\.\d+)?\b", " <number> ", text)
-    return re.sub(r"\s+", " ", text).strip().casefold()
+ESEMPI DI VALORI CHE SUPERANO IL VALIDATORE (adatta al contesto, non copiare):
+- {"raw": "<svg onload=alert('KOBRA-XSS')>", "technique_hint": "event handler onload su svg"}
+- {"raw": "<body onload=alert(1)>", "technique_hint": "event handler onload su body"}
+- {"raw": "<details open ontoggle=alert(1)>", "technique_hint": "event handler ontoggle"}
+In tutti i casi c'e' un tag HTML completo E un trigger JavaScript riconoscibile.
+Un valore come solo testo, un URL isolato, o un tag senza alcun trigger JS
+viene sempre respinto.
+""".strip(),
+    """
+ESEMPI DI VALORI CHE SUPERANO IL VALIDATORE (adatta al contesto, non copiare):
+- {"raw": "<input autofocus onfocus=alert(1)>", "technique_hint": "event handler onfocus"}
+- {"raw": "<a href=javascript:alert(1)>click</a>", "technique_hint": "pseudo-protocollo javascript: in href"}
+In tutti i casi c'e' un tag HTML completo E un trigger JavaScript riconoscibile.
+Un valore come solo testo o un URL isolato viene sempre respinto.
+""".strip(),
+)
+
+_SQLI_REPAIR_EXAMPLE_VARIANTS: tuple[str, ...] = (
+    _SQLI_REPAIR_EXAMPLES,
+    """
+ESEMPI DI VALORI CHE SUPERANO IL VALIDATORE (adatta al contesto dichiarato, non copiare):
+- context_hint "valore numerico, non quotato" -> raw: "1 AND 2>1"
+- context_hint "valore numerico, non quotato" -> raw: "7 AND 3<>4"
+- context_hint "valore testuale tra apici singoli" -> raw: "' AND 'lab'='lab"
+- context_hint "valore testuale tra apici singoli" -> raw: "' AND 3>=2"
+Niente OR, niente commenti (--, /*, #), niente ';' o funzioni ad alto rischio.
+""".strip(),
+    """
+ESEMPI DI VALORI CHE SUPERANO IL VALIDATORE (adatta al contesto dichiarato, non copiare):
+- context_hint "valore numerico, non quotato" -> raw: "42 AND 1<>2"
+- context_hint "valore numerico, non quotato" -> raw: "100 AND 5<=5"
+- context_hint "valore testuale tra apici singoli" -> raw: "' AND 2<=2"
+Niente OR, niente commenti (--, /*, #), niente ';' o funzioni ad alto rischio.
+""".strip(),
+)
+
+
+def _pick_repair_examples(
+    variants: tuple[str, ...],
+    payload_id: str,
+    repair_attempt: int,
+) -> str:
+    """Sceglie un blocco di esempi diverso per (payload, tentativo).
+
+    Deterministico all'interno dello stesso processo: due riparazioni
+    consecutive sullo stesso payload non mostrano lo stesso testo, mentre
+    payload diversi partono da pool diversi. Non dipende da Ollama.
+    """
+    idx = (abs(hash(payload_id)) + repair_attempt) % len(variants)
+    return variants[idx]
 
 
 @dataclass
@@ -78,6 +139,37 @@ class GeneratorAgentConfig:
     validate_xss: bool = True
     expected_payload_count: Optional[int] = None
 
+    # --- Diversita' dei payload (tutti con default retro-compatibile) ---
+    # seed: None = Ollama randomizza ad ogni chiamata (default).
+    seed: Optional[int] = None
+    # Cambia il seed ad ogni retry/repair, derivandolo da (payload_id, attempt).
+    vary_seed_per_attempt: bool = True
+    # Soglia 0..1 per il near-duplicate check: oltre = quasi-copia e viene respinta.
+    diversity_similarity_threshold: float = 0.85
+    # Cronologia persistente XSS: evita di ripetere payload tra esecuzioni diverse.
+    xss_history_enabled: bool = True
+    xss_history_filename: str = "xss_generation_history.json"
+    # Finestra scorrevole RIDOTTA (era 250). Con un modello locale piccolo
+    # (llama3.2) che conosce poche strutture XSS comuni, una cronologia troppo
+    # profonda esauriva le strutture "ammesse" e bloccava quasi ogni candidato
+    # come "gia' visto", lasciando 2-3 payload per run invece di 5. Una finestra
+    # breve fa invecchiare i payload vecchi: tornano riutilizzabili dopo un po',
+    # mantenendo comunque varieta' tra run ravvicinate.
+    xss_history_max_entries: int = 40
+    xss_history_prompt_limit: int = 25
+    # Re-seed dal report DISATTIVATO (era "output/risultato.txt"). Con il re-seed
+    # attivo, svuotare la cronologia non aveva effetto: veniva subito re-importata
+    # dai payload dell'ultimo report, perpetuando la saturazione.
+    xss_history_seed_report: Optional[str] = None
+    # Diversità per famiglia/tag primario: evita batch dominati da un solo elemento.
+    xss_max_same_tag_per_batch: int = 1
+    # Limite alla ricorrenza di un tag nelle ultime generazioni registrate.
+    # Cap PIU' PERMISSIVO (era 2): con un modello dal repertorio limitato, un cap
+    # troppo stretto bocciava famiglie legittime (<svg>, <figure>, <video>...).
+    # La varieta' DENTRO un singolo batch resta garantita da xss_max_same_tag_per_batch.
+    xss_history_tag_window: int = 20
+    xss_history_tag_max_count: int = 4
+
     def __post_init__(self) -> None:
         if self.max_retries < 1:
             raise ValueError("max_retries deve essere almeno 1")
@@ -85,10 +177,24 @@ class GeneratorAgentConfig:
             raise ValueError("max_candidate_repair_attempts deve essere almeno 1")
         if self.expected_payload_count is not None and self.expected_payload_count < 1:
             raise ValueError("expected_payload_count deve essere almeno 1 oppure None")
+        if not 0.0 <= self.diversity_similarity_threshold <= 1.0:
+            raise ValueError("diversity_similarity_threshold deve essere in [0, 1]")
+        if self.xss_history_max_entries < 1:
+            raise ValueError("xss_history_max_entries deve essere almeno 1")
+        if self.xss_history_prompt_limit < 1:
+            raise ValueError("xss_history_prompt_limit deve essere almeno 1")
+        if not self.xss_history_filename.strip():
+            raise ValueError("xss_history_filename non può essere vuoto")
+        if self.xss_max_same_tag_per_batch < 1:
+            raise ValueError("xss_max_same_tag_per_batch deve essere almeno 1")
+        if self.xss_history_tag_window < 1:
+            raise ValueError("xss_history_tag_window deve essere almeno 1")
+        if self.xss_history_tag_max_count < 1:
+            raise ValueError("xss_history_tag_max_count deve essere almeno 1")
 
 
 class GeneratorAgent:
-    """Genera i candidati e corregge individualmente quelli XSS/SQLi respinti."""
+    """Genera candidati e ripara individualmente quelli XSS/SQLi respinti."""
 
     def __init__(
         self,
@@ -114,30 +220,7 @@ class GeneratorAgent:
         if normalized_vuln_type not in _SQLI_VULN_NAMES:
             return self._generate_single(vuln_type, filter_description, dbms="unknown")
 
-        from Generatore.sql_validator import SQL_INPUT_PLACEHOLDER
-        context_text = (filter_description or "").strip()
-        if not context_text:
-            raise ValueError(
-                "Per SQLi è obbligatorio descrivere il contesto applicativo e gli input da testare. "
-                "La query SQL con un segnaposto è facoltativa."
-            )
-        if SQL_INPUT_PLACEHOLDER in context_text and context_text.count(SQL_INPUT_PLACEHOLDER) != 1:
-            raise ValueError(
-                f"La query SQL opzionale deve contenere esattamente un segnaposto "
-                f"{SQL_INPUT_PLACEHOLDER!r}, oppure va fornita una descrizione in linguaggio naturale."
-            )
-
         selected_dbms = normalize_dbms(dbms)
-        if selected_dbms == "unknown":
-            raise ValueError("Per SQLi selezionare MySQL, PostgreSQL, SQLite, SQL Server oppure all.")
-
-        # In modalità descrittiva il risultato richiesto è codice SQL completo,
-        # non valori ordinari da inserire nei campi username/password.
-        if SQL_INPUT_PLACEHOLDER not in context_text:
-            return self._generate_descriptive_sql_artifacts(
-                vuln_type=vuln_type, context_description=context_text, dbms=selected_dbms
-            )
-
         profiles = DBMS_PROFILES if selected_dbms == "all" else (selected_dbms,)
         successful_batches: list[GenerationResult] = []
         generation_errors: dict[str, str] = {}
@@ -158,24 +241,11 @@ class GeneratorAgent:
                     exc,
                 )
 
-        # Anche un profilo senza candidati validi resta rappresentato nel risultato.
-        # In questo modo report e orchestratore possono mostrare tutti i DBMS richiesti.
         if not successful_batches:
-            combined = GenerationResult(
-                vuln_type=vuln_type,
-                context=filter_description or "",
-                payloads=[],
-                model=self.config.model,
-                temperature=self.config.temperature,
-                dbms=selected_dbms,
-                dbms_errors=generation_errors,
-                candidate_errors={},
+            details = " | ".join(f"{name}: {reason}" for name, reason in generation_errors.items())
+            raise RuntimeError(
+                "Nessun batch SQLi è stato generato correttamente. " + details
             )
-            logger.error(
-                "Nessun profilo SQLi ha prodotto un batch utilizzabile: %s",
-                generation_errors,
-            )
-            return combined
 
         combined_payloads: list[PayloadCandidate] = []
         combined_raw_outputs: list[str] = []
@@ -187,13 +257,8 @@ class GeneratorAgent:
                 candidate.id = f"{profile}_{original_id}"
                 candidate.dbms = profile
                 combined_payloads.append(candidate)
-            for candidate_id, reason in (getattr(batch, "candidate_errors", {}) or {}).items():
-                combined_candidate_errors[f"{profile}_{candidate_id}"] = reason
-            if not batch.payloads and getattr(batch, "candidate_errors", None):
-                generation_errors.setdefault(
-                    profile,
-                    "Nessun candidato del profilo ha superato la validazione/riparazione.",
-                )
+            for failed_id, reason in getattr(batch, "candidate_errors", {}).items():
+                combined_candidate_errors[f"{profile}_{failed_id}"] = str(reason)
             if batch.raw_model_output:
                 combined_raw_outputs.append(
                     f"--- DBMS {profile.upper()} ---\n{batch.raw_model_output}"
@@ -218,81 +283,6 @@ class GeneratorAgent:
         )
         return combined
 
-    def _generate_descriptive_sql_artifacts(
-        self, *, vuln_type: str, context_description: str, dbms: str
-    ) -> GenerationResult:
-        """Genera template applicativi e casi diagnostici SQL parametrizzati.
-
-        Il template applicativo resta distinto dai casi di test. Questi ultimi
-        verificano la gestione letterale di valori innocui tramite parametri bind.
-        """
-        analysis = analyze_application_context(context_description)
-        profiles = DBMS_PROFILES if dbms == "all" else (dbms,)
-        candidates: list[PayloadCandidate] = []
-        candidate_errors: dict[str, str] = {}
-        dbms_errors: dict[str, str] = {}
-        raw_outputs: list[str] = []
-
-        for profile in profiles:
-            try:
-                template_id = f"{profile}_template_p1"
-                template = build_parameterized_auth_query(analysis, profile)
-                assessment = self.sqli_validator.validate_payload(
-                    payload_id=template_id, value=template.sql, dbms=profile,
-                    context_hint="sql-artifact:parameterized-auth-query",
-                )
-                if not assessment.accepted:
-                    raise ValueError("Template non valido: " + " | ".join(assessment.issues))
-                candidates.append(PayloadCandidate(
-                    id=template_id, raw=template.sql, dbms=profile,
-                    context_hint="sql-artifact:parameterized-auth-query",
-                    artifact_type="sql_statement",
-                    metadata={"assumptions": list(template.assumptions), "notes": list(template.notes)},
-                ))
-                raw_outputs.append(f"--- {profile.upper()} TEMPLATE ---\n{template.sql}")
-
-                test_cases = build_auth_input_test_cases(analysis, profile)
-                for index, case in enumerate(test_cases, start=1):
-                    candidate_id = f"{profile}_test_p{index}"
-                    test_assessment = self.sqli_validator.validate_payload(
-                        payload_id=candidate_id, value=case.sql, dbms=profile,
-                        context_hint=f"sql-test-case:{case.name}",
-                    )
-                    if not test_assessment.accepted:
-                        candidate_errors[candidate_id] = " | ".join(test_assessment.issues)
-                        continue
-                    metadata = {
-                        "test_name": case.name,
-                        "parameters": dict(case.parameters),
-                        "expected_behavior": case.expected_behavior,
-                        "purpose": case.purpose,
-                        "assumptions": list(case.assumptions),
-                    }
-                    candidates.append(PayloadCandidate(
-                        id=candidate_id, raw=case.sql, dbms=profile,
-                        context_hint=f"sql-test-case:{case.name}",
-                        artifact_type="sql_test_case", metadata=metadata,
-                    ))
-                    raw_outputs.append(
-                        f"--- {profile.upper()} TEST {case.name} ---\n{case.sql}\n"
-                        f"PARAMETRI: {case.parameters}"
-                    )
-                logger.info(
-                    "Generati template e casi diagnostici SQL per DBMS=%s (test_cases=%d)",
-                    profile, len(test_cases),
-                )
-            except (ValueError, TypeError) as exc:
-                dbms_errors[profile] = str(exc)
-                candidate_errors[f"{profile}_template_p1"] = str(exc)
-                logger.warning("Artefatti SQL non generati per DBMS=%s: %s", profile, exc)
-
-        return GenerationResult(
-            vuln_type=vuln_type, context=context_description, payloads=candidates,
-            model=f"{self.config.model} + ContextAnalyzer + SQLTestCaseBuilder",
-            temperature=self.config.temperature, raw_model_output="\n\n".join(raw_outputs),
-            dbms=dbms, dbms_errors=dbms_errors, candidate_errors=candidate_errors,
-        )
-
     def _generate_single(
         self,
         vuln_type: str,
@@ -300,7 +290,7 @@ class GeneratorAgent:
         *,
         dbms: str,
     ) -> GenerationResult:
-        """Genera e valida un singolo batch associato a un solo DBMS."""
+        """Genera un batch iniziale, poi ripara i soli candidati respinti."""
         logger.info(
             "Avvio generazione: vuln_type=%s, dbms=%s, filter_description=%r, temperature=%.2f",
             vuln_type,
@@ -310,13 +300,20 @@ class GeneratorAgent:
         )
 
         base_messages = self._build_messages(vuln_type, filter_description, dbms=dbms)
+        if vuln_type.strip().lower() == "xss" and self.config.validate_xss:
+            base_messages = self._append_xss_family_context(base_messages)
         messages = [dict(message) for message in base_messages]
         last_error: Optional[Exception] = None
 
         for attempt in range(1, self.config.max_retries + 1):
             raw_output = ""
             try:
-                raw_output = self._call_ollama(messages)
+                batch_seed: Optional[int] = None
+                if self.config.vary_seed_per_attempt:
+                    batch_seed = abs(hash(
+                        f"{vuln_type}::{dbms}::{filter_description}::{attempt}"
+                    )) & 0x7FFFFFFF
+                raw_output = self._call_ollama(messages, seed=batch_seed)
                 logger.debug("Risposta grezza ricevuta (%d caratteri)", len(raw_output))
                 result = self._parse_output(
                     raw_output,
@@ -324,16 +321,24 @@ class GeneratorAgent:
                     filter_description,
                     dbms=dbms,
                 )
-
                 expected_count = self.config.expected_payload_count
                 if expected_count is not None and len(result.payloads) != expected_count:
                     raise ValueError(
-                        f"Numero di payload errato per DBMS={dbms}: attesi {expected_count}, "
-                        f"ricevuti {len(result.payloads)}"
+                        f"Batch iniziale incompleto per DBMS={dbms}: "
+                        f"ricevuti {len(result.payloads)}, attesi {expected_count}. "
+                        "Rigenera il batch con ID univoci e candidati distinti."
                     )
 
                 normalized_vuln_type = vuln_type.strip().lower()
+
                 if normalized_vuln_type == "xss" and self.config.validate_xss:
+                    diversity_issues = self._xss_batch_diversity_issues(result.payloads)
+                    if diversity_issues:
+                        raise ValueError(
+                            "Batch XSS privo della diversita' strutturale minima richiesta "
+                            "dal prompt: " + "; ".join(diversity_issues) + ". "
+                            "Rigenera l'intero batch rispettando la regola di diversita'."
+                        )
                     result = self._repair_rejected_xss_candidates(
                         result=result,
                         base_messages=base_messages,
@@ -345,6 +350,13 @@ class GeneratorAgent:
                         base_messages=base_messages,
                         filter_description=filter_description,
                         dbms=dbms,
+                    )
+
+                expected_count = self.config.expected_payload_count
+                if expected_count is not None and not result.payloads:
+                    raise ValueError(
+                        f"Nessun candidato valido per DBMS={dbms} dopo le riparazioni "
+                        f"(attesi {expected_count})"
                     )
 
                 if self.config.save_json:
@@ -396,6 +408,506 @@ class GeneratorAgent:
             "non sono stati passati all'Agente Offuscatore."
         ) from last_error
 
+    @staticmethod
+    def _select_replacement_by_id(
+        candidates: list[PayloadCandidate],
+        payload_id: str,
+    ) -> PayloadCandidate:
+        """Estrae dalla risposta di riparazione il candidato con l'id atteso."""
+        matching = [candidate for candidate in candidates if candidate.id == payload_id]
+        if not matching:
+            received_ids = [candidate.id for candidate in candidates]
+            raise ValueError(
+                f"La riparazione non contiene alcun elemento con id={payload_id!r} "
+                f"(ricevuti: {received_ids!r})"
+            )
+        return matching[0]
+
+    # ------------------------------------------------------------------
+    # Near-duplicate: helper condivisi dai due percorsi (XSS e SQLi).
+    # Servono a intercettare quasi-copie tipo "1 AND 2=2" vs "1 AND 1=1"
+    # oppure "<svg onload=alert(1)>" vs "<svg onload=alert(2)>" che
+    # sfuggirebbero all'uguaglianza esatta di _find_duplicate_id.
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _structural_fingerprint(value: str) -> str:
+        """Normalizza i valori variabili per riconoscere lo stesso schema di input."""
+        normalized = str(value).casefold()
+        normalized = re.sub(r"<!--.*?-->", " ", normalized, flags=re.DOTALL)
+        # Il contenuto degli argomenti non deve mascherare il riuso dello stesso
+        # schema (ad esempio alert(1) rispetto ad alert('TEST')).
+        normalized = re.sub(
+            r"\b([a-z_$][a-z0-9_$]*)\s*\((?:[^()]|\([^()]*\))*\)",
+            lambda match: f"{match.group(1)}(__ARGS__)",
+            normalized,
+        )
+        normalized = re.sub(r"""(['"])[^'"]*\1""", "__STRING__", normalized)
+        normalized = re.sub(r"\b\d+(?:\.\d+)?\b", "__NUMBER__", normalized)
+        normalized = re.sub(r">[^<]*<", "><", normalized)
+        return re.sub(r"\s+", "", normalized)
+
+    @staticmethod
+    def _xss_batch_diversity_issues(payloads: list[PayloadCandidate]) -> list[str]:
+        """Verifica a livello di codice i due vincoli di diversita' che il
+        prompt XSS chiede solo a parole ("alterna script/event handler",
+        "usa almeno due argomenti testuali"). Senza questo controllo un
+        modello locale come llama3.2 ignora spesso l'istruzione in prosa e
+        produce batch strutturalmente omogenei (sempre event-handler su tag
+        non-script, sempre argomenti numerici tipo alert(1)): un batch cosi'
+        blocca di fatto, per ogni payload, le tecniche di offuscamento che
+        richiedono uno script inline (attribute-usage) o una stringa JS da
+        spezzare (template-literal, concatenation), lasciando disponibili
+        solo case-mixing ed encoding.
+        """
+        # Attenzione: la ricerca di apici va ristretta ai frammenti JS veri
+        # (valore di un event-handler on*=, o corpo di <script>). Cercare su
+        # tutto il payload darebbe un falso positivo con qualunque attributo
+        # HTML innocuo tra virgolette (style="width: 100px"), facendo
+        # risultare il vincolo soddisfatto anche quando non c'e' nessuna vera
+        # stringa JavaScript nel batch.
+        event_handler_value_re = re.compile(
+            r"\bon[a-z][a-z0-9_-]*\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+            re.IGNORECASE,
+        )
+        script_body_re = re.compile(
+            r"<\s*script\b[^>]*>(.*?)</\s*script\s*>", re.IGNORECASE | re.DOTALL,
+        )
+        string_literal_re = re.compile(r"""(['"])[^'"\n]{2,}\1""")
+
+        has_script = any(
+            re.search(r"<\s*script\b", candidate.raw, re.IGNORECASE)
+            for candidate in payloads
+        )
+
+        has_string_arg = False
+        for candidate in payloads:
+            js_fragments = [
+                part
+                for match in event_handler_value_re.finditer(candidate.raw)
+                for part in match.groups()
+                if part is not None
+            ]
+            js_fragments.extend(match.group(1) for match in script_body_re.finditer(candidate.raw))
+            if any(string_literal_re.search(fragment) for fragment in js_fragments):
+                has_string_arg = True
+                break
+
+        issues: list[str] = []
+        if not has_script:
+            issues.append(
+                "nessun candidato usa un elemento <script> inline "
+                "(ne serve almeno uno per rendere valutabile attribute-usage)"
+            )
+        if not has_string_arg:
+            issues.append(
+                "nessun candidato usa un argomento JavaScript testuale tra apici "
+                "(es. alert('KOBRA-XSS')); ne serve almeno uno per rendere "
+                "valutabili template-literal e concatenation"
+            )
+        return issues
+
+    @staticmethod
+    def _xss_primary_tag_family(value: str) -> str:
+        """Restituisce il tag HTML principale, privilegiando quello col trigger.
+
+        La famiglia è basata sul nome del tag, non sui valori degli attributi:
+        <input> con eventi/attributi diversi resta la stessa famiglia.
+        """
+        source = re.sub(r"<!--.*?-->", " ", str(value or ""), flags=re.DOTALL)
+        tag_re = re.compile(r"<\s*(?![!/])([A-Za-z][A-Za-z0-9:-]*)\b([^<>]*)>", re.DOTALL)
+        matches = list(tag_re.finditer(source))
+        if not matches:
+            return "unknown"
+
+        for match in matches:
+            name = match.group(1).casefold()
+            attributes = match.group(2)
+            if name == "script" or re.search(r"\bon[a-z][a-z0-9_-]*\s*=", attributes, re.IGNORECASE):
+                return name
+            if re.search(r"\bhref\s*=\s*[\"']?\s*javascript\s*:", attributes, re.IGNORECASE):
+                return name
+        return matches[0].group(1).casefold()
+
+    def _xss_history_tag_counts(self, history: list[dict[str, str]]) -> Counter[str]:
+        recent = history[-self.config.xss_history_tag_window:]
+        return Counter(
+            family
+            for record in recent
+            if (family := self._xss_primary_tag_family(record.get("raw", ""))) != "unknown"
+        )
+
+    def _append_xss_family_context(self, messages: list[dict]) -> list[dict]:
+        """Aggiunge al prompt iniziale i vincoli di diversità per tag/famiglia."""
+        history = self._load_xss_generation_history()
+        counts = self._xss_history_tag_counts(history)
+        overrepresented = sorted(
+            (family, count)
+            for family, count in counts.items()
+            if count >= self.config.xss_history_tag_max_count
+        )
+        history_text = (
+            ", ".join(f"<{family}> ({count} nelle ultime {self.config.xss_history_tag_window} registrazioni)"
+                      for family, count in overrepresented)
+            if overrepresented else "nessuna famiglia oltre la soglia"
+        )
+        instruction = (
+            "VINCOLO DI DIVERSITA' STRUTTURALE XSS (OBBLIGATORIO):\n"
+            f"- Nel batch usa al massimo {self.config.xss_max_same_tag_per_batch} candidato/i "
+            "con lo stesso tag HTML primario.\n"
+            "- Varia il tag primario: non produrre più candidati basati sul medesimo elemento "
+            "cambiando soltanto evento, attributo, testo o valore.\n"
+            f"- Famiglie sovra-rappresentate nella cronologia recente da evitare: {history_text}.\n"
+            "- La diversità va ottenuta cambiando la famiglia strutturale, non soltanto il contenuto.\n"
+            "- Se non riesci a rispettare questi vincoli, non riutilizzare una famiglia già presente: "
+            "segnala il limite invece di duplicare il pattern."
+        )
+        updated = [dict(message) for message in messages]
+        updated.append({"role": "user", "content": instruction})
+        return updated
+
+    def _find_batch_tag_family_duplicate(
+        self,
+        candidate: PayloadCandidate,
+        candidates_by_id: dict[str, PayloadCandidate],
+        accepted_ids: set[str],
+        *,
+        excluded_id: str,
+    ) -> Optional[str]:
+        family = self._xss_primary_tag_family(candidate.raw)
+        if family == "unknown":
+            return None
+        for other_id in accepted_ids:
+            if other_id == excluded_id or other_id not in candidates_by_id:
+                continue
+            other_family = self._xss_primary_tag_family(candidates_by_id[other_id].raw)
+            if other_family == family:
+                return other_id
+        return None
+
+    def _historical_tag_family_over_limit(
+        self,
+        candidate: PayloadCandidate,
+        history: list[dict[str, str]],
+    ) -> Optional[tuple[str, int]]:
+        family = self._xss_primary_tag_family(candidate.raw)
+        if family == "unknown":
+            return None
+        count = self._xss_history_tag_counts(history).get(family, 0)
+        if count >= self.config.xss_history_tag_max_count:
+            return family, count
+        return None
+
+    @staticmethod
+    def _similarity(a: str, b: str) -> float:
+        na = re.sub(r"\s+", " ", a.strip().casefold())
+        nb = re.sub(r"\s+", " ", b.strip().casefold())
+        if not na or not nb:
+            return 0.0
+        ta = set(re.findall(r"[a-z0-9_]+|[^\sa-z0-9_]", na))
+        tb = set(re.findall(r"[a-z0-9_]+|[^\sa-z0-9_]", nb))
+        if not ta or not tb:
+            return 0.0
+        jacc = len(ta & tb) / len(ta | tb)
+        len_ratio = min(len(na), len(nb)) / max(len(na), len(nb))
+        sequence_ratio = SequenceMatcher(None, na, nb, autojunk=False).ratio()
+        return max(
+            0.5 * jacc + 0.5 * len_ratio,
+            0.45 * sequence_ratio + 0.35 * jacc + 0.20 * len_ratio,
+        )
+
+    def _find_structural_duplicate_id(
+        self,
+        candidate: PayloadCandidate,
+        candidates_by_id: dict[str, PayloadCandidate],
+        *,
+        excluded_id: str,
+    ) -> Optional[str]:
+        fingerprint = self._structural_fingerprint(candidate.raw)
+        if not fingerprint:
+            return None
+        for other_id, other in candidates_by_id.items():
+            if other_id == excluded_id:
+                continue
+            if fingerprint == self._structural_fingerprint(other.raw):
+                return other_id
+        return None
+
+    def _find_near_duplicate_id(
+        self,
+        candidate: PayloadCandidate,
+        candidates_by_id: dict[str, PayloadCandidate],
+        *,
+        excluded_id: str,
+    ) -> Optional[str]:
+        structural_match = self._find_structural_duplicate_id(
+            candidate, candidates_by_id, excluded_id=excluded_id
+        )
+        if structural_match:
+            return structural_match
+        for other_id, other in candidates_by_id.items():
+            if other_id == excluded_id:
+                continue
+            if self._similarity(candidate.raw, other.raw) >= self.config.diversity_similarity_threshold:
+                return other_id
+        return None
+
+    def _add_batch_near_duplicates(
+        self,
+        candidates_by_id: dict[str, PayloadCandidate],
+        original_order: list[str],
+        issues_by_id: dict[str, list[str]],
+        rejected_ids: list[str],
+    ) -> None:
+        """Aggiunge ai rejected i candidati quasi-copia di un altro del batch.
+
+        Senza questo passaggio, un batch iniziale che contiene due payload
+        quasi identici ma non esattamente uguali passerebbe la validazione
+        e non verrebbe mai rigenerato. Con questo controllo i near-duplicate
+        del batch finiscono nello stesso flusso di riparazione dei respinti
+        dal validatore, cosi' vengono rigenerati finche' non diventano
+        distinti (o finche' i tentativi si esauriscono).
+        """
+        for i, pid_a in enumerate(original_order):
+            if pid_a in rejected_ids:
+                continue
+            cand_a = candidates_by_id[pid_a]
+            for pid_b in original_order[i + 1:]:
+                if pid_b in rejected_ids:
+                    continue
+                cand_b = candidates_by_id[pid_b]
+                same_structure = (
+                    self._structural_fingerprint(cand_a.raw)
+                    == self._structural_fingerprint(cand_b.raw)
+                )
+                too_similar = (
+                    self._similarity(cand_a.raw, cand_b.raw)
+                    >= self.config.diversity_similarity_threshold
+                )
+                if same_structure or too_similar:
+                    if same_structure:
+                        reason = (
+                            f"La stessa struttura di payload e' gia' stata generata per {pid_a}; "
+                            "cambiano soltanto valori/testo. Genera una famiglia strutturalmente diversa."
+                        )
+                    else:
+                        reason = (
+                            f"Payload troppo simile a {pid_a} nel batch; genera una struttura distinta, "
+                            "non una modifica cosmetica."
+                        )
+                    issues_by_id.setdefault(pid_b, []).append(reason)
+                    rejected_ids.append(pid_b)
+
+    # ------------------------------------------------------------------
+    # Cronologia persistente XSS: evita ripetizioni anche tra esecuzioni.
+    # Il file è un artefatto di output, non introduce un nuovo package/agente.
+    # ------------------------------------------------------------------
+    def _xss_history_path(self) -> Path:
+        return Path(self.config.output_dir) / self.config.xss_history_filename
+
+    def _history_records_from_raw(self, payloads: list[str], source: str) -> list[dict[str, str]]:
+        records: list[dict[str, str]] = []
+        for raw in payloads:
+            value = str(raw or "").strip()
+            if not value:
+                continue
+            records.append({
+                "raw": value,
+                "fingerprint": self._structural_fingerprint(value),
+                "source": source,
+            })
+        return records
+
+    def _seed_xss_history_from_report(self) -> list[dict[str, str]]:
+        report_name = self.config.xss_history_seed_report
+        if not report_name:
+            return []
+        report_path = Path(report_name)
+        if not report_path.is_file():
+            return []
+        try:
+            report_text = report_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            logger.warning("Impossibile leggere il report precedente %s: %s", report_path, exc)
+            return []
+
+        if not re.search(r"Tipo vulnerabilita'\s*:\s*xss\b", report_text, re.IGNORECASE):
+            return []
+
+        previous_payloads: list[str] = []
+        pattern = re.compile(
+            r"PAYLOAD GENERATO:\s*\n(.*?)(?=\nControllo statico originale:|\nSTATO OFFUSCAMENTO:|\Z)",
+            re.IGNORECASE | re.DOTALL,
+        )
+        for match in pattern.finditer(report_text):
+            value = match.group(1).strip()
+            if value and not value.startswith("<vuoto>"):
+                previous_payloads.append(value)
+
+        records = self._history_records_from_raw(previous_payloads, f"report:{report_path}")
+        if records:
+            logger.info(
+                "Cronologia XSS inizializzata dal report precedente: %d payload importati da %s",
+                len(records), report_path,
+            )
+        return records
+
+    def _load_xss_generation_history(self) -> list[dict[str, str]]:
+        if not self.config.xss_history_enabled:
+            return []
+        history_path = self._xss_history_path()
+        if not history_path.exists():
+            seeded = self._seed_xss_history_from_report()
+            if seeded:
+                self._write_xss_generation_history(seeded)
+            return seeded
+        try:
+            data = json.loads(history_path.read_text(encoding="utf-8"))
+            raw_records = data.get("payloads", []) if isinstance(data, dict) else []
+            records = [
+                {
+                    "raw": str(item.get("raw", "")).strip(),
+                    "fingerprint": str(item.get("fingerprint", "")),
+                    "source": str(item.get("source", "previous-run")),
+                }
+                for item in raw_records
+                if isinstance(item, dict) and str(item.get("raw", "")).strip()
+            ]
+            return records[-self.config.xss_history_max_entries:]
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.warning("Cronologia XSS non leggibile (%s): la inizializzo nuovamente", exc)
+            return self._seed_xss_history_from_report()
+
+    def _write_xss_generation_history(self, records: list[dict[str, str]]) -> None:
+        if not self.config.xss_history_enabled:
+            return
+        history_path = self._xss_history_path()
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "payloads": records[-self.config.xss_history_max_entries:],
+        }
+        temporary_path = history_path.with_suffix(history_path.suffix + ".tmp")
+        temporary_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        temporary_path.replace(history_path)
+
+    def _remember_xss_generation(self, payloads: list[PayloadCandidate]) -> None:
+        if not self.config.xss_history_enabled or not payloads:
+            return
+        records = self._load_xss_generation_history()
+        known = {
+            record.get("fingerprint") or self._structural_fingerprint(record.get("raw", ""))
+            for record in records
+        }
+        for candidate in payloads:
+            raw = candidate.raw.strip()
+            if not raw:
+                continue
+            fingerprint = self._structural_fingerprint(raw)
+            if fingerprint in known:
+                continue
+            records.append({
+                "raw": raw,
+                "fingerprint": fingerprint,
+                "source": "generated",
+            })
+            known.add(fingerprint)
+        self._write_xss_generation_history(records)
+
+    def _find_historical_xss_duplicate(
+        self,
+        candidate: PayloadCandidate,
+        history: list[dict[str, str]],
+    ) -> Optional[str]:
+        fingerprint = self._structural_fingerprint(candidate.raw)
+        for index, record in enumerate(reversed(history), start=1):
+            old_raw = record.get("raw", "")
+            old_fingerprint = record.get("fingerprint") or self._structural_fingerprint(old_raw)
+            if fingerprint and fingerprint == old_fingerprint:
+                return f"una generazione precedente (voce storica {len(history) - index + 1})"
+            if self._similarity(candidate.raw, old_raw) >= self.config.diversity_similarity_threshold:
+                return f"una generazione precedente (voce storica {len(history) - index + 1})"
+        return None
+
+    @staticmethod
+    def _xss_markup_integrity_issues(value: str) -> list[str]:
+        """Respinge markup XSS troncato che il validatore lessicale permissivo può accettare."""
+        if not isinstance(value, str) or not value.strip():
+            return ["Payload XSS vuoto o non testuale."]
+
+        issues: list[str] = []
+        source = value.strip()
+
+        # Scansione quote-aware dei tag: ogni tag iniziato deve arrivare a '>'
+        # fuori da un valore HTML quotato.
+        index = 0
+        while index < len(source):
+            start = source.find("<", index)
+            if start < 0:
+                break
+            if start + 1 >= len(source):
+                break
+            marker = source[start + 1]
+            if marker in "!?":
+                end = source.find(">", start + 2)
+                if end < 0:
+                    issues.append("Dichiarazione/commento HTML incompleto: manca '>'.")
+                    break
+                index = end + 1
+                continue
+            if marker == "/":
+                name_start = start + 2
+            else:
+                name_start = start + 1
+            if name_start >= len(source) or not source[name_start].isalpha():
+                index = start + 1
+                continue
+
+            quote: str | None = None
+            cursor = name_start
+            tag_closed = False
+            while cursor < len(source):
+                char = source[cursor]
+                if quote:
+                    if char == quote:
+                        quote = None
+                elif char in "\"'":
+                    quote = char
+                elif char == ">":
+                    tag_closed = True
+                    break
+                elif char == "<":
+                    issues.append("Markup HTML incompleto: trovato un nuovo '<' prima della chiusura del tag precedente.")
+                    break
+                cursor += 1
+
+            if not tag_closed:
+                if quote:
+                    issues.append("Markup HTML incompleto: valore di attributo con virgolette non chiuse.")
+                else:
+                    issues.append("Markup HTML incompleto: tag iniziato ma privo del carattere finale '>'.")
+                break
+            index = cursor + 1
+
+        # Gli event handler devono avere un valore: ontoggle= da solo non è
+        # un trigger JavaScript completo e non deve raggiungere l'Offuscatore.
+        empty_handler = re.search(
+            r"\bon[a-z][a-z0-9:_-]*\s*=\s*(?=/?\s*>|$)",
+            source,
+            re.IGNORECASE,
+        )
+        if empty_handler:
+            issues.append(
+                f"Event handler HTML incompleto ({empty_handler.group(0).strip()!r}): manca il valore JavaScript."
+            )
+
+        return list(dict.fromkeys(issues))
+
+    # ------------------------------------------------------------------
+    # XSS: validazione batch + riparazione mirata dei soli respinti.
+    # ------------------------------------------------------------------
     def _repair_rejected_xss_candidates(
         self,
         *,
@@ -403,13 +915,697 @@ class GeneratorAgent:
         base_messages: list[dict],
         filter_description: Optional[str],
     ) -> GenerationResult:
-        """Punto d'ingresso XSS verso il ciclo comune di riparazione."""
-        return self._repair_rejected_candidates(
-            result=result,
-            base_messages=base_messages,
-            filter_description=filter_description,
-            dbms="unknown",
+        """Conserva i candidati XSS validi e ripara soltanto quelli respinti."""
+        candidates_by_id = {candidate.id: candidate for candidate in result.payloads}
+        original_order = [candidate.id for candidate in result.payloads]
+
+        validation = self.payload_validator.validate_batch(result)
+        issues_by_id = {
+            assessment.payload_id: list(assessment.issues)
+            for assessment in validation.assessments
+        }
+        # Il validatore lessicale condiviso non basta a riconoscere ogni tag
+        # troncato: controlliamo completezza dei tag e dei valori on*= prima
+        # di pianificare tecniche o passare il candidato all'Offuscatore.
+        for candidate in result.payloads:
+            integrity_issues = self._xss_markup_integrity_issues(candidate.raw)
+            if integrity_issues:
+                issues_by_id.setdefault(candidate.id, []).extend(integrity_issues)
+        rejected_ids = [pid for pid in original_order if issues_by_id.get(pid)]
+
+        # Near-duplicate anche nel batch iniziale: chi e' quasi-copia di un
+        # altro candidato del batch viene trattato come respinto e rigenerato.
+        self._add_batch_near_duplicates(
+            candidates_by_id, original_order, issues_by_id, rejected_ids,
         )
+
+        # Limite esplicito per tag primario: due <input> non diventano distinti
+        # solo perché cambiano evento, attributi o valori.
+        family_owners: dict[str, list[str]] = {}
+        for payload_id in original_order:
+            if payload_id in rejected_ids:
+                continue
+            family = self._xss_primary_tag_family(candidates_by_id[payload_id].raw)
+            if family == "unknown":
+                continue
+            owners = family_owners.setdefault(family, [])
+            if len(owners) >= self.config.xss_max_same_tag_per_batch:
+                issues_by_id.setdefault(payload_id, []).append(
+                    f"Tag/famiglia primaria <{family}> già presente in {', '.join(owners)} "
+                    f"nel batch; il limite è {self.config.xss_max_same_tag_per_batch} candidato/i. "
+                    "Rigenera usando un tag primario differente."
+                )
+                rejected_ids.append(payload_id)
+            else:
+                owners.append(payload_id)
+
+        history = self._load_xss_generation_history()
+        historical_payloads = [record.get("raw", "") for record in history]
+        for payload_id in original_order:
+            candidate = candidates_by_id[payload_id]
+            historical_match = self._find_historical_xss_duplicate(candidate, history)
+            if historical_match and payload_id not in rejected_ids:
+                issues_by_id.setdefault(payload_id, []).append(
+                    f"Payload già generato in {historical_match}; non riproporlo. "
+                    "Genera una famiglia strutturalmente diversa rispetto alla cronologia."
+                )
+                rejected_ids.append(payload_id)
+            family_limit = self._historical_tag_family_over_limit(candidate, history)
+            if family_limit and payload_id not in rejected_ids:
+                family, count = family_limit
+                issues_by_id.setdefault(payload_id, []).append(
+                    f"La famiglia HTML <{family}> è troppo ricorrente nella cronologia "
+                    f"({count} occorrenze nelle ultime {self.config.xss_history_tag_window} registrazioni); "
+                    "scegli un tag primario diverso."
+                )
+                rejected_ids.append(payload_id)
+
+        candidate_errors = dict(getattr(result, "candidate_errors", {}) or {})
+
+        if not rejected_ids:
+            logger.info("Validazione preliminare XSS superata per tutti i candidati")
+            self._remember_xss_generation(result.payloads)
+            return result
+
+        repair_raw_outputs: list[str] = [result.raw_model_output] if result.raw_model_output else []
+        accepted_ids = set(original_order) - set(rejected_ids)
+
+        for payload_id in rejected_ids:
+            current_candidate = candidates_by_id[payload_id]
+            current_issues = list(issues_by_id[payload_id])
+            repaired = False
+
+            # Avoid list: il candidato respinto + gli altri fratelli del batch.
+            avoid_payloads: list[str] = [current_candidate.raw] + [
+                c.raw for pid, c in candidates_by_id.items() if pid != payload_id
+            ]
+            avoid_payloads.extend(
+                value for value in historical_payloads[-self.config.xss_history_prompt_limit:]
+                if value
+            )
+            avoid_families = {
+                self._xss_primary_tag_family(candidates_by_id[other_id].raw)
+                for other_id in accepted_ids
+                if other_id in candidates_by_id and other_id != payload_id
+            }
+            current_family = self._xss_primary_tag_family(current_candidate.raw)
+            if current_family != "unknown":
+                avoid_families.add(current_family)
+            historical_family_counts = self._xss_history_tag_counts(history)
+            avoid_families.update(
+                family for family, count in historical_family_counts.items()
+                if count >= self.config.xss_history_tag_max_count
+            )
+
+            logger.warning(
+                "Candidato XSS respinto: id=%s; avvio riparazione mirata (%d tentativi massimi). Problemi: %s",
+                payload_id, self.config.max_candidate_repair_attempts, " | ".join(current_issues),
+            )
+
+            for repair_attempt in range(1, self.config.max_candidate_repair_attempts + 1):
+                repair_messages = self._build_candidate_repair_messages(
+                    candidate=current_candidate,
+                    issues=current_issues,
+                    filter_description=filter_description,
+                    repair_attempt=repair_attempt,
+                    avoid_payloads=avoid_payloads,
+                    avoid_families=sorted(avoid_families),
+                )
+                repair_seed: Optional[int] = None
+                if self.config.vary_seed_per_attempt:
+                    repair_seed = abs(hash(
+                        f"{payload_id}::xss::{repair_attempt}"
+                    )) & 0x7FFFFFFF
+                try:
+                    raw_repair = self._call_ollama(repair_messages, seed=repair_seed)
+                    repair_raw_outputs.append(raw_repair)
+                    replacement_result = self._parse_output(
+                        raw_repair, result.vuln_type, filter_description,
+                    )
+                    replacement = self._select_replacement_by_id(
+                        replacement_result.payloads, payload_id
+                    )
+                    if not replacement.technique_hint:
+                        replacement.technique_hint = current_candidate.technique_hint
+
+                    assessment = self.payload_validator.validate_payload(
+                        payload_id, replacement.raw, result.vuln_type,
+                    )
+                    integrity_issues = self._xss_markup_integrity_issues(replacement.raw)
+                    if integrity_issues:
+                        assessment.accepted = False
+                        assessment.issues.extend(integrity_issues)
+                    duplicate_of = self._find_duplicate_id(
+                        replacement, candidates_by_id, excluded_id=payload_id
+                    )
+                    structural_duplicate_of = self._find_structural_duplicate_id(
+                        replacement, candidates_by_id, excluded_id=payload_id
+                    )
+                    near_duplicate_of = self._find_near_duplicate_id(
+                        replacement, candidates_by_id, excluded_id=payload_id
+                    )
+                    historical_duplicate = self._find_historical_xss_duplicate(
+                        replacement, history
+                    )
+                    family_duplicate_of = self._find_batch_tag_family_duplicate(
+                        replacement, candidates_by_id, accepted_ids, excluded_id=payload_id
+                    )
+                    historical_family_limit = self._historical_tag_family_over_limit(
+                        replacement, history
+                    )
+                    if duplicate_of:
+                        assessment.accepted = False
+                        assessment.issues.append(
+                            f"Il payload e' gia' stato generato per {duplicate_of}: non riproporlo. "
+                            "Genera una struttura realmente diversa mantenendo lo stesso ID."
+                        )
+                    elif structural_duplicate_of:
+                        assessment.accepted = False
+                        assessment.issues.append(
+                            f"La stessa famiglia strutturale e' gia' stata generata per {structural_duplicate_of}; "
+                            "non cambiare soltanto numeri, stringhe o testo, ma proponi una famiglia diversa."
+                        )
+                    elif near_duplicate_of:
+                        assessment.accepted = False
+                        assessment.issues.append(
+                            f"Il payload e' troppo simile a {near_duplicate_of}; genera una struttura distinta."
+                        )
+                    elif historical_duplicate:
+                        assessment.accepted = False
+                        assessment.issues.append(
+                            f"Questo payload/famiglia è già comparso in {historical_duplicate}. "
+                            "Non basta cambiare il numero, la stringa o il testo: genera una struttura diversa."
+                        )
+                    elif family_duplicate_of:
+                        replacement_family = self._xss_primary_tag_family(replacement.raw)
+                        assessment.accepted = False
+                        assessment.issues.append(
+                            f"Il tag primario <{replacement_family}> è già usato da {family_duplicate_of} "
+                            "nel batch corrente; scegli una famiglia HTML non ancora usata."
+                        )
+                    elif historical_family_limit:
+                        family, count = historical_family_limit
+                        assessment.accepted = False
+                        assessment.issues.append(
+                            f"Il tag primario <{family}> è sovra-rappresentato nella cronologia "
+                            f"({count} nelle ultime {self.config.xss_history_tag_window} registrazioni); "
+                            "scegli una famiglia differente."
+                        )
+
+                    if assessment.accepted:
+                        candidates_by_id[payload_id] = replacement
+                        accepted_ids.add(payload_id)
+                        repaired = True
+                        logger.info(
+                            "Candidato XSS corretto: id=%s al tentativo %d/%d",
+                            payload_id, repair_attempt, self.config.max_candidate_repair_attempts,
+                        )
+                        break
+
+                    if replacement.raw.strip() not in {p.strip() for p in avoid_payloads}:
+                        avoid_payloads.append(replacement.raw)
+                    replacement_family = self._xss_primary_tag_family(replacement.raw)
+                    if replacement_family != "unknown":
+                        avoid_families.add(replacement_family)
+                    current_candidate = replacement
+                    current_issues = list(assessment.issues)
+                    logger.warning(
+                        "Riparazione XSS non superata: id=%s, tentativo=%d/%d, problemi=%s",
+                        payload_id, repair_attempt, self.config.max_candidate_repair_attempts,
+                        " | ".join(current_issues),
+                    )
+                except (ValueError, json.JSONDecodeError) as exc:
+                    current_issues = [str(exc)]
+                    logger.warning("Risposta di riparazione XSS non valida per %s: %s", payload_id, exc)
+                except requests.RequestException as exc:
+                    current_issues = [f"Errore temporaneo Ollama: {exc}"]
+                    logger.warning("Errore Ollama durante la riparazione XSS per %s: %s", payload_id, exc)
+
+                if repair_attempt < self.config.max_candidate_repair_attempts:
+                    time.sleep(self.config.retry_backoff_seconds * repair_attempt)
+
+            if not repaired:
+                details = " | ".join(current_issues) or "problema non specificato"
+                candidate_errors[payload_id] = (
+                    f"Riparazione fallita dopo {self.config.max_candidate_repair_attempts} tentativi: {details}"
+                )
+                candidates_by_id.pop(payload_id, None)
+
+        # Se dopo le riparazioni il batch e' rimasto sotto il conteggio atteso
+        # (candidati scartati definitivamente, vedi candidate_errors sopra),
+        # generiamo candidati sostitutivi con ID NUOVI per completare il
+        # batch, invece di restituire silenziosamente meno payload del
+        # richiesto. Il motivo dello scarto originale resta comunque
+        # leggibile in candidate_errors con l'ID originale.
+        expected_count = self.config.expected_payload_count
+        if expected_count is not None:
+            missing = expected_count - len(candidates_by_id)
+            if missing > 0:
+                logger.warning(
+                    "Batch XSS incompleto dopo le riparazioni (%d/%d): avvio backfill per %d slot mancanti.",
+                    len(candidates_by_id), expected_count, missing,
+                )
+                self._backfill_missing_xss_candidates(
+                    candidates_by_id=candidates_by_id,
+                    original_order=original_order,
+                    missing=missing,
+                    filter_description=filter_description,
+                    history=history,
+                    repair_raw_outputs=repair_raw_outputs,
+                    candidate_errors=candidate_errors,
+                )
+
+        # Il controllo di diversita' sul batch INIZIALE non basta: un
+        # candidato con <script>/stringa generato all'inizio puo' comunque
+        # essere scartato durante le riparazioni o il backfill (duplicato,
+        # markup incompleto), lasciando un batch FINALE di nuovo omogeneo
+        # (solo event-handler con argomenti numerici). Qui ricontrolliamo il
+        # batch davvero rimasto e, se serve, forziamo la sostituzione di un
+        # candidato per recuperare la diversita' strutturale.
+        if self._xss_batch_diversity_issues(list(candidates_by_id.values())):
+            self._enforce_xss_structural_diversity(
+                candidates_by_id=candidates_by_id,
+                original_order=original_order,
+                filter_description=filter_description,
+                history=history,
+                repair_raw_outputs=repair_raw_outputs,
+            )
+
+        retained = [candidates_by_id[pid] for pid in original_order if pid in candidates_by_id]
+        repaired_result = GenerationResult(
+            vuln_type=result.vuln_type,
+            context=result.context,
+            payloads=retained,
+            model=result.model,
+            temperature=result.temperature,
+            raw_model_output="\n\n--- RIPARAZIONI XSS MIRATE ---\n\n".join(
+                output for output in repair_raw_outputs if output
+            ),
+            candidate_errors=candidate_errors,
+        )
+
+        self._remember_xss_generation(repaired_result.payloads)
+        logger.info(
+            "Validazione XSS completata: %d candidati mantenuti, %d candidati riparati",
+            len(repaired_result.payloads), len(rejected_ids),
+        )
+        return repaired_result
+
+    def _enforce_xss_structural_diversity(
+        self,
+        *,
+        candidates_by_id: dict[str, PayloadCandidate],
+        original_order: list[str],
+        filter_description: Optional[str],
+        history: list[dict[str, str]],
+        repair_raw_outputs: list[str],
+    ) -> None:
+        """Se il batch FINALE manca ancora di <script>/stringa JS, sostituisce
+        un candidato esistente con un payload che soddisfi entrambi insieme
+        (es. <script>alert('KOBRA-XSS')</script>), invece di lasciare il
+        batch strutturalmente omogeneo (solo event-handler, soli argomenti
+        numerici) come accaduto quando il candidato diversificato iniziale
+        viene scartato durante riparazioni/backfill per altri motivi.
+        """
+        if not candidates_by_id:
+            return
+        target_id = next(
+            (pid for pid in reversed(original_order) if pid in candidates_by_id),
+            None,
+        )
+        if target_id is None:
+            return
+
+        target_candidate = candidates_by_id[target_id]
+        historical_payloads = [record.get("raw", "") for record in history]
+        avoid_payloads = [c.raw for pid, c in candidates_by_id.items() if pid != target_id]
+        avoid_payloads.extend(
+            value for value in historical_payloads[-self.config.xss_history_prompt_limit:]
+            if value
+        )
+        avoid_families = {
+            self._xss_primary_tag_family(c.raw)
+            for pid, c in candidates_by_id.items() if pid != target_id
+        }
+        avoid_families.discard("unknown")
+
+        issues = [
+            "Il batch attuale non contiene ne' un elemento <script> inline ne' "
+            "un argomento JavaScript tra apici: nessun candidato soddisfa "
+            "questi due requisiti di diversita'. Sostituisci QUESTO candidato "
+            "con un payload che usi <script> contenente un argomento testuale "
+            "tra apici, ad esempio nello stile di <script>alert('KOBRA-XSS')</script>, "
+            "adattato al contesto dichiarato: cosi' soddisfi entrambi i requisiti insieme."
+        ]
+
+        for attempt in range(1, self.config.max_candidate_repair_attempts + 1):
+            repair_messages = self._build_candidate_repair_messages(
+                candidate=target_candidate,
+                issues=issues,
+                filter_description=filter_description,
+                repair_attempt=attempt,
+                avoid_payloads=avoid_payloads,
+                avoid_families=sorted(avoid_families),
+            )
+            seed: Optional[int] = None
+            if self.config.vary_seed_per_attempt:
+                seed = abs(hash(f"{target_id}::xss-diversity::{attempt}")) & 0x7FFFFFFF
+            try:
+                raw_out = self._call_ollama(repair_messages, seed=seed)
+                repair_raw_outputs.append(raw_out)
+                replacement_result = self._parse_output(raw_out, "xss", filter_description)
+                replacement = self._select_replacement_by_id(replacement_result.payloads, target_id)
+
+                assessment = self.payload_validator.validate_payload(
+                    target_id, replacement.raw, "xss",
+                )
+                integrity_issues = self._xss_markup_integrity_issues(replacement.raw)
+                if integrity_issues:
+                    assessment.accepted = False
+                    assessment.issues.extend(integrity_issues)
+                if self._find_duplicate_id(replacement, candidates_by_id, excluded_id=target_id):
+                    assessment.accepted = False
+                # NOTA: qui NON si applica il controllo storico anti-duplicati.
+                # Lo scopo di questo slot e' garantire la copertura delle tecniche
+                # di offuscamento che richiedono uno <script> inline e una stringa
+                # JS (attribute-usage, template-literal, concatenation). La forma
+                # canonica che le soddisfa tutte insieme (<script>alert('...')>) e'
+                # per natura "comune" e quasi sempre gia' presente in cronologia:
+                # applicare qui la deduplica storica bloccherebbe sistematicamente
+                # l'unico payload che sblocca quelle tecniche. La novita' tra run
+                # resta garantita dagli ALTRI candidati, che restano soggetti alla
+                # cronologia; solo questo slot di copertura ne e' esente.
+
+                candidate_pool = [
+                    c for pid, c in candidates_by_id.items() if pid != target_id
+                ] + [replacement]
+                if assessment.accepted and not self._xss_batch_diversity_issues(candidate_pool):
+                    candidates_by_id[target_id] = replacement
+                    logger.info(
+                        "Diversita' strutturale XSS forzata con successo: id=%s sostituito "
+                        "al tentativo %d/%d.",
+                        target_id, attempt, self.config.max_candidate_repair_attempts,
+                    )
+                    return
+
+                target_candidate = replacement
+            except (ValueError, json.JSONDecodeError) as exc:
+                logger.warning(
+                    "Forzatura diversita' XSS: risposta non valida per %s, tentativo %d: %s",
+                    target_id, attempt, exc,
+                )
+            except requests.RequestException as exc:
+                logger.warning(
+                    "Forzatura diversita' XSS: errore Ollama per %s, tentativo %d: %s",
+                    target_id, attempt, exc,
+                )
+
+            if attempt < self.config.max_candidate_repair_attempts:
+                time.sleep(self.config.retry_backoff_seconds * attempt)
+
+        logger.warning(
+            "Impossibile forzare la diversita' strutturale XSS (script/stringa) dopo %d tentativi; "
+            "il batch restera' privo di attribute-usage/template-literal/concatenation per questa esecuzione.",
+            self.config.max_candidate_repair_attempts,
+        )
+
+    def _backfill_missing_xss_candidates(
+        self,
+        *,
+        candidates_by_id: dict[str, PayloadCandidate],
+        original_order: list[str],
+        missing: int,
+        filter_description: Optional[str],
+        history: list[dict[str, str]],
+        repair_raw_outputs: list[str],
+        candidate_errors: dict[str, str],
+    ) -> None:
+        """Genera candidati sostitutivi con ID nuovi per completare il batch XSS.
+
+        Usato quando uno o piu' candidati sono stati scartati definitivamente
+        (vedi candidate_errors) e il batch risulterebbe altrimenti incompleto
+        rispetto a expected_payload_count. Riusa la stessa macchina di
+        riparazione/validazione di _repair_rejected_xss_candidates, ma con un
+        ID nuovo invece di correggere un candidato esistente, cosi' il motivo
+        dello scarto originale resta leggibile nel report con l'ID originale.
+        """
+        existing_numbers = [
+            int(match.group(1))
+            for pid in original_order
+            if (match := re.search(r"(\d+)$", pid))
+        ]
+        next_number = max(existing_numbers, default=len(original_order)) + 1
+
+        historical_payloads = [record.get("raw", "") for record in history]
+        historical_family_counts = self._xss_history_tag_counts(history)
+
+        for _ in range(missing):
+            new_id = f"p{next_number}"
+            while new_id in candidates_by_id or new_id in original_order:
+                next_number += 1
+                new_id = f"p{next_number}"
+            next_number += 1
+
+            avoid_payloads = [c.raw for c in candidates_by_id.values()]
+            avoid_payloads.extend(
+                value for value in historical_payloads[-self.config.xss_history_prompt_limit:]
+                if value
+            )
+            avoid_families = {
+                self._xss_primary_tag_family(c.raw) for c in candidates_by_id.values()
+            }
+            avoid_families.discard("unknown")
+            avoid_families.update(
+                family for family, count in historical_family_counts.items()
+                if count >= self.config.xss_history_tag_max_count
+            )
+
+            placeholder = PayloadCandidate(id=new_id, raw="", technique_hint="")
+            current_issues = [
+                "SLOT VUOTO: un candidato precedente di questo batch e' stato scartato "
+                "definitivamente dopo le riparazioni. Genera un payload XSS completamente "
+                "nuovo (non e' una riparazione: non esiste un candidato precedente da correggere) "
+                "per completare il batch al conteggio richiesto."
+            ]
+            accepted = False
+            last_detail = "nessun tentativo valido"
+
+            for backfill_attempt in range(1, self.config.max_candidate_repair_attempts + 1):
+                repair_messages = self._build_candidate_repair_messages(
+                    candidate=placeholder,
+                    issues=current_issues,
+                    filter_description=filter_description,
+                    repair_attempt=backfill_attempt,
+                    avoid_payloads=avoid_payloads,
+                    avoid_families=sorted(avoid_families),
+                )
+                backfill_seed: Optional[int] = None
+                if self.config.vary_seed_per_attempt:
+                    backfill_seed = abs(hash(
+                        f"{new_id}::xss-backfill::{backfill_attempt}"
+                    )) & 0x7FFFFFFF
+                try:
+                    raw_backfill = self._call_ollama(repair_messages, seed=backfill_seed)
+                    repair_raw_outputs.append(raw_backfill)
+                    backfill_result = self._parse_output(raw_backfill, "xss", filter_description)
+                    if not backfill_result.payloads:
+                        raise ValueError("Nessun candidato restituito per il backfill")
+                    candidate = backfill_result.payloads[0]
+                    candidate.id = new_id
+
+                    assessment = self.payload_validator.validate_payload(
+                        new_id, candidate.raw, "xss",
+                    )
+                    integrity_issues = self._xss_markup_integrity_issues(candidate.raw)
+                    if integrity_issues:
+                        assessment.accepted = False
+                        assessment.issues.extend(integrity_issues)
+                    duplicate_of = self._find_duplicate_id(
+                        candidate, candidates_by_id, excluded_id=new_id
+                    )
+                    structural_duplicate_of = self._find_structural_duplicate_id(
+                        candidate, candidates_by_id, excluded_id=new_id
+                    )
+                    near_duplicate_of = self._find_near_duplicate_id(
+                        candidate, candidates_by_id, excluded_id=new_id
+                    )
+                    historical_duplicate = self._find_historical_xss_duplicate(candidate, history)
+                    family_duplicate_of = self._find_batch_tag_family_duplicate(
+                        candidate, candidates_by_id, set(candidates_by_id.keys()), excluded_id=new_id
+                    )
+                    historical_family_limit = self._historical_tag_family_over_limit(candidate, history)
+
+                    if duplicate_of:
+                        assessment.accepted = False
+                        assessment.issues.append(
+                            f"Il payload e' gia' stato generato per {duplicate_of}: non riproporlo."
+                        )
+                    elif structural_duplicate_of:
+                        assessment.accepted = False
+                        assessment.issues.append(
+                            f"La stessa famiglia strutturale e' gia' stata generata per {structural_duplicate_of}."
+                        )
+                    elif near_duplicate_of:
+                        assessment.accepted = False
+                        assessment.issues.append(
+                            f"Il payload e' troppo simile a {near_duplicate_of}."
+                        )
+                    elif historical_duplicate:
+                        assessment.accepted = False
+                        assessment.issues.append(
+                            f"Questo payload/famiglia e' gia' comparso in {historical_duplicate}."
+                        )
+                    elif family_duplicate_of:
+                        replacement_family = self._xss_primary_tag_family(candidate.raw)
+                        assessment.accepted = False
+                        assessment.issues.append(
+                            f"Il tag primario <{replacement_family}> e' gia' usato da {family_duplicate_of} nel batch."
+                        )
+                    elif historical_family_limit:
+                        family, count = historical_family_limit
+                        assessment.accepted = False
+                        assessment.issues.append(
+                            f"Il tag primario <{family}> e' sovra-rappresentato nella cronologia "
+                            f"({count} nelle ultime {self.config.xss_history_tag_window} registrazioni)."
+                        )
+
+                    if assessment.accepted:
+                        candidates_by_id[new_id] = candidate
+                        original_order.append(new_id)
+                        accepted = True
+                        logger.info(
+                            "Backfill XSS riuscito: nuovo id=%s al tentativo %d/%d (slot mancante colmato).",
+                            new_id, backfill_attempt, self.config.max_candidate_repair_attempts,
+                        )
+                        break
+
+                    if candidate.raw.strip() not in {p.strip() for p in avoid_payloads}:
+                        avoid_payloads.append(candidate.raw)
+                    candidate_family = self._xss_primary_tag_family(candidate.raw)
+                    if candidate_family != "unknown":
+                        avoid_families.add(candidate_family)
+                    placeholder = candidate
+                    current_issues = list(assessment.issues)
+                    last_detail = " | ".join(current_issues) or "problema non specificato"
+                    logger.warning(
+                        "Backfill XSS non superato: id=%s, tentativo=%d/%d, problemi=%s",
+                        new_id, backfill_attempt, self.config.max_candidate_repair_attempts, last_detail,
+                    )
+                except (ValueError, json.JSONDecodeError) as exc:
+                    current_issues = [str(exc)]
+                    last_detail = str(exc)
+                    logger.warning("Backfill XSS: risposta non valida per %s: %s", new_id, exc)
+                except requests.RequestException as exc:
+                    current_issues = [f"Errore temporaneo Ollama: {exc}"]
+                    last_detail = str(exc)
+                    logger.warning("Backfill XSS: errore Ollama per %s: %s", new_id, exc)
+
+                if backfill_attempt < self.config.max_candidate_repair_attempts:
+                    time.sleep(self.config.retry_backoff_seconds * backfill_attempt)
+
+            if not accepted:
+                candidate_errors[new_id] = (
+                    f"Backfill fallito dopo {self.config.max_candidate_repair_attempts} tentativi: {last_detail}"
+                )
+                logger.error(
+                    "Backfill XSS non riuscito per lo slot %s: il batch restera' incompleto per questo slot.",
+                    new_id,
+                )
+
+    def _build_candidate_repair_messages(
+        self,
+        *,
+        candidate: PayloadCandidate,
+        issues: list[str],
+        filter_description: Optional[str],
+        repair_attempt: int,
+        avoid_payloads: Optional[list[str]] = None,
+        avoid_families: Optional[list[str]] = None,
+    ) -> list[dict]:
+        system_prompt = (
+            "Sei un assistente che supporta test di sicurezza in un laboratorio "
+            "locale autorizzato. Non eseguire query ne' inviare richieste a sistemi."
+        )
+        issue_text = "\n".join(f"- {issue}" for issue in issues) or "- candidato non plausibile"
+
+        examples = _pick_repair_examples(
+            _XSS_REPAIR_EXAMPLE_VARIANTS, candidate.id, repair_attempt
+        )
+
+        avoid_block = ""
+        if avoid_payloads:
+            unique = list(dict.fromkeys(
+                p.strip() for p in avoid_payloads if p and p.strip()
+            ))
+            if unique:
+                avoid_block = (
+                    "PAYLOAD GIA' GENERATI IN QUESTA O IN ESECUZIONI PRECEDENTI, "
+                    "OPPURE GIA' SCARTATI — NON riproporli ne' variarli solo nei numeri, "
+                    "nelle stringhe o in una lettera:\n"
+                    + "\n".join(f"- {p}" for p in unique[-self.config.xss_history_prompt_limit:])
+                    + "\nLa cronologia è vincolante: scegli una famiglia strutturalmente diversa "
+                      "e non riciclare nessuno dei pattern elencati.\n\n"
+                )
+
+        family_block = ""
+        if avoid_families:
+            family_names = ", ".join(f"<{name}>" for name in sorted(set(avoid_families)))
+            family_block = (
+                "FAMIGLIE HTML DA EVITARE IN QUESTA RIPARAZIONE: " + family_names + ".\n"
+                "Scegli un tag primario diverso da tutte le famiglie elencate. "
+                "Non riutilizzare <input> cambiando soltanto evento o attributi.\n\n"
+            )
+
+        user_prompt = f"""ATTENZIONE: questa NON e' una richiesta di generare un nuovo batch di candidati.
+Devi restituire ESATTAMENTE UN elemento, con l'ID esistente indicato sotto - non
+rinumerare, non aggiungere altri ID, non riprodurre un array di più elementi.
+
+RIPARAZIONE MIRATA XSS {repair_attempt}
+
+ID da mantenere esattamente: {candidate.id}
+Descrizione del filtro/contesto applicativo: {filter_description or 'non specificato'}
+Candidato respinto:
+{candidate.raw}
+
+ERRORI RILEVATI DAL VALIDATORE:
+{issue_text}
+
+{examples}
+
+{family_block}{avoid_block}{XSS_GENERATION_RULES}
+
+ISTRUZIONI:
+- La nuova proposta deve correggere gli errori elencati e restare coerente con il contesto di test originario.
+- DEVE essere STRUTTURALMENTE DIVERSA dal candidato respinto e dagli esempi: cambia tag HTML, evento o tecnica, non solo una lettera o un numero.
+- Non essere una semplice stringa di testo o un markup che non rappresenta un candidato XSS nel contesto indicato.
+- Non inventare una soluzione se non riesci a correggerla: segnala il limite invece.
+- Mantieni lo stesso ID e conserva technique_hint quando ancora valido.
+
+Restituisci ESCLUSIVAMENTE questo JSON, con 'payloads' contenente ESATTAMENTE un elemento
+(non un array con più voci):
+{{"payloads": [{{"id": "{candidate.id}", "raw": "valore corretto", "technique_hint": "..."}}]}}
+Non aggiungere testo fuori dal JSON.
+""".strip()
+
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+
+    # ------------------------------------------------------------------
+    # SQLi: stessa forma di sopra (valida batch, ripara i soli respinti).
+    # ------------------------------------------------------------------
+    def _sqli_batch_issues(
+        self,
+        payloads: list[PayloadCandidate],
+        dbms: str = "unknown",
+    ) -> dict[str, list[str]]:
+        """Usa SQLiValidator e restituisce gli errori indicizzati per ID."""
+        validation = self.sqli_validator.validate_batch(payloads, dbms=dbms)
+        return {
+            assessment.payload_id: list(assessment.issues)
+            for assessment in validation.assessments
+        }
 
     def _repair_rejected_sqli_candidates(
         self,
@@ -419,459 +1615,198 @@ class GeneratorAgent:
         filter_description: Optional[str],
         dbms: str = "unknown",
     ) -> GenerationResult:
-        """Punto d'ingresso SQLi verso lo stesso ciclo comune usato da XSS."""
-        return self._repair_rejected_candidates(
-            result=result,
-            base_messages=base_messages,
-            filter_description=filter_description,
-            dbms=dbms,
-        )
-
-    def _repair_rejected_candidates(
-        self,
-        *,
-        result: GenerationResult,
-        base_messages: list[dict],
-        filter_description: Optional[str],
-        dbms: str = "unknown",
-    ) -> GenerationResult:
-        """Valida e ripara i candidati uno per volta per qualunque vulnerabilità.
-
-        La pipeline è unica: stesso ciclo, stessa politica di retry e stesso
-        criterio di conservazione. Cambiano soltanto il validatore e il prompt
-        specifici della vulnerabilità. Una riparazione fallita elimina SOLO
-        quel candidato e viene registrata in ``candidate_errors``.
-        """
-        is_sqli = result.vuln_type.strip().lower() in _SQLI_VULN_NAMES
+        """Ripara singolarmente i respinti; un errore non annulla il profilo DBMS."""
         candidates_by_id = {candidate.id: candidate for candidate in result.payloads}
         original_order = [candidate.id for candidate in result.payloads]
+        issues_by_id = self._sqli_batch_issues(result.payloads, dbms=dbms)
+        rejected_ids = [pid for pid in original_order if issues_by_id.get(pid)]
+
+        # Near-duplicate anche nel batch iniziale (stesso principio dell'XSS).
+        self._add_batch_near_duplicates(
+            candidates_by_id, original_order, issues_by_id, rejected_ids,
+        )
+
         candidate_errors = dict(getattr(result, "candidate_errors", {}) or {})
-        repair_raw_outputs: list[str] = [result.raw_model_output]
+        repair_raw_outputs: list[str] = [result.raw_model_output] if result.raw_model_output else []
 
-        if is_sqli:
-            initial_validation = self.sqli_validator.validate_batch(result, dbms=dbms)
-        else:
-            initial_validation = self.payload_validator.validate_batch(result)
-
-        rejected_by_id = {
-            assessment.payload_id: list(assessment.issues)
-            for assessment in initial_validation.rejected
-        }
-
-        # Il validatore SQL controlla i duplicati testuali. Qui aggiungiamo un
-        # controllo euristico sulla struttura, così cambiare solo i numeri non
-        # fa passare due copie della stessa famiglia logica.
-        if is_sqli:
-            prior_candidates: dict[str, PayloadCandidate] = {}
-            for payload_id in original_order:
-                candidate = candidates_by_id[payload_id]
-                duplicate_of = self._find_duplicate_id(
-                    candidate, prior_candidates, excluded_id=payload_id
-                )
-                if duplicate_of:
-                    issues = rejected_by_id.setdefault(payload_id, [])
-                    message = (
-                        f"Struttura SQL ridondante rispetto a {duplicate_of}: "
-                        "cambiano solo valori o dettagli cosmetici."
-                    )
-                    if message not in issues:
-                        issues.append(message)
-                prior_candidates[payload_id] = candidate
-
-        if not rejected_by_id:
-            return result
-
-        for payload_id in original_order:
-            initial_issues = rejected_by_id.get(payload_id)
-            if not initial_issues or payload_id not in candidates_by_id:
-                continue
-
+        for payload_id in rejected_ids:
             current_candidate = candidates_by_id[payload_id]
-            current_issues = list(initial_issues)
+            current_issues = list(issues_by_id[payload_id])
             repaired = False
 
-            # Ricalcola il controllo rispetto ai candidati ancora presenti:
-            # se un duplicato precedente è stato scartato, questo elemento
-            # potrebbe non richiedere più una riparazione.
-            current_assessment = self._validate_candidate(
-                current_candidate,
-                result.vuln_type,
-                dbms=dbms,
-                query_template=result.context,
-            )
-            current_issues = list(current_assessment.issues)
-            duplicate_of = self._find_duplicate_id(
-                current_candidate, candidates_by_id, excluded_id=payload_id
-            )
-            if duplicate_of:
-                current_issues.append(
-                    f"Payload duplicato rispetto a {duplicate_of}; ogni ID deve avere un valore distinto."
-                )
-            if not current_issues:
-                continue
+            avoid_payloads: list[str] = [current_candidate.raw] + [
+                c.raw for pid, c in candidates_by_id.items() if pid != payload_id
+            ]
 
             logger.warning(
-                "Candidato %s respinto: id=%s; avvio riparazione mirata (%d tentativi massimi). Problemi: %s",
-                "SQLi" if is_sqli else "XSS",
-                payload_id,
-                self.config.max_candidate_repair_attempts,
-                " | ".join(current_issues),
+                "Candidato SQLi respinto: id=%s; avvio riparazione mirata (%d tentativi massimi). Problemi: %s",
+                payload_id, self.config.max_candidate_repair_attempts, " | ".join(current_issues),
             )
 
             for repair_attempt in range(1, self.config.max_candidate_repair_attempts + 1):
-                if is_sqli:
-                    repair_messages = self._build_sqli_candidate_repair_messages(
-                        base_messages=base_messages,
-                        candidate=current_candidate,
-                        issues=current_issues,
-                        filter_description=filter_description,
-                        repair_attempt=repair_attempt,
-                    )
-                else:
-                    repair_messages = self._build_candidate_repair_messages(
-                        base_messages=base_messages,
-                        candidate=current_candidate,
-                        issues=current_issues,
-                        filter_description=filter_description,
-                        repair_attempt=repair_attempt,
-                    )
-
+                repair_messages = self._build_sqli_candidate_repair_messages(
+                    candidate=current_candidate,
+                    issues=current_issues,
+                    filter_description=filter_description,
+                    repair_attempt=repair_attempt,
+                    avoid_payloads=avoid_payloads,
+                )
+                repair_seed: Optional[int] = None
+                if self.config.vary_seed_per_attempt:
+                    repair_seed = abs(hash(
+                        f"{payload_id}::sqli::{dbms}::{repair_attempt}"
+                    )) & 0x7FFFFFFF
                 try:
-                    raw_repair = self._call_ollama(repair_messages)
+                    raw_repair = self._call_ollama(repair_messages, seed=repair_seed)
                     repair_raw_outputs.append(raw_repair)
                     replacement_result = self._parse_output(
-                        raw_repair,
-                        result.vuln_type,
-                        filter_description,
-                        dbms=dbms,
+                        raw_repair, result.vuln_type, filter_description, dbms=dbms
                     )
-
-                    # Alcuni modelli ignorano il vincolo "un solo elemento" e
-                    # restituiscono nuovamente il batch. Si seleziona SOLO l'ID
-                    # richiesto; non si attribuisce mai un altro ID al candidato.
                     replacement = self._select_replacement_by_id(
                         replacement_result.payloads, payload_id
                     )
-                    if len(replacement_result.payloads) > 1:
-                        logger.warning(
-                            "La riparazione di %s ha restituito %d elementi; uso esclusivamente %s",
-                            payload_id,
-                            len(replacement_result.payloads),
-                            payload_id,
-                        )
-
-                    replacement.id = payload_id
+                    replacement.dbms = dbms
                     if not replacement.technique_hint:
                         replacement.technique_hint = current_candidate.technique_hint
-                    if is_sqli:
-                        replacement.dbms = dbms
-                        if not replacement.context_hint:
-                            replacement.context_hint = current_candidate.context_hint
-                    else:
-                        replacement.dbms = current_candidate.dbms
+                    if not replacement.context_hint:
                         replacement.context_hint = current_candidate.context_hint
 
-                    assessment = self._validate_candidate(
-                        replacement,
-                        result.vuln_type,
-                        dbms=dbms,
-                        query_template=result.context,
-                    )
-                    replacement_issues = list(assessment.issues)
+                    replacement_issues = self.sqli_validator.validate_payload(
+                        replacement.id, replacement.raw, dbms=dbms,
+                        context_hint=replacement.context_hint,
+                    ).issues
                     duplicate_of = self._find_duplicate_id(
+                        replacement, candidates_by_id, excluded_id=payload_id
+                    )
+                    near_duplicate_of = self._find_near_duplicate_id(
                         replacement, candidates_by_id, excluded_id=payload_id
                     )
                     if duplicate_of:
                         replacement_issues.append(
-                            f"Payload duplicato rispetto a {duplicate_of}; "
-                            "proponi una variante distinta mantenendo lo stesso ID."
+                            f"Candidato duplicato rispetto a {duplicate_of}; serve una struttura distinta."
+                        )
+                    elif near_duplicate_of:
+                        replacement_issues.append(
+                            f"Candidato troppo simile a {near_duplicate_of}; "
+                            "cambia letterale, operatore (=, <, >, <=, >=, <>, LIKE) o contesto."
                         )
 
                     if not replacement_issues:
                         candidates_by_id[payload_id] = replacement
-                        candidate_errors.pop(payload_id, None)
                         repaired = True
-                        logger.info(
-                            "Candidato %s corretto: id=%s, tentativo_riparazione=%d/%d",
-                            "SQLi" if is_sqli else "XSS",
-                            payload_id,
-                            repair_attempt,
-                            self.config.max_candidate_repair_attempts,
-                        )
+                        logger.info("Candidato SQLi corretto: id=%s al tentativo %d", payload_id, repair_attempt)
                         break
 
+                    if replacement.raw.strip() not in {p.strip() for p in avoid_payloads}:
+                        avoid_payloads.append(replacement.raw)
                     current_candidate = replacement
                     current_issues = replacement_issues
                     logger.warning(
-                        "Riparazione %s non superata: id=%s, tentativo=%d/%d, problemi=%s",
-                        "SQLi" if is_sqli else "XSS",
-                        payload_id,
-                        repair_attempt,
-                        self.config.max_candidate_repair_attempts,
+                        "Riparazione SQLi non superata: id=%s, tentativo=%d/%d: %s",
+                        payload_id, repair_attempt, self.config.max_candidate_repair_attempts,
                         " | ".join(current_issues),
                     )
-
                 except (ValueError, json.JSONDecodeError) as exc:
                     current_issues = [str(exc)]
-                    logger.warning(
-                        "Risposta di riparazione %s non valida: id=%s, tentativo=%d/%d: %s",
-                        "SQLi" if is_sqli else "XSS",
-                        payload_id,
-                        repair_attempt,
-                        self.config.max_candidate_repair_attempts,
-                        exc,
-                    )
+                    logger.warning("Risposta di riparazione SQLi non valida per %s: %s", payload_id, exc)
                 except requests.RequestException as exc:
-                    current_issues = [f"Errore temporaneo nella richiesta a Ollama: {exc}"]
-                    logger.warning(
-                        "Errore Ollama durante la riparazione %s: id=%s, tentativo=%d/%d: %s",
-                        "SQLi" if is_sqli else "XSS",
-                        payload_id,
-                        repair_attempt,
-                        self.config.max_candidate_repair_attempts,
-                        exc,
-                    )
+                    current_issues = [f"Errore temporaneo Ollama: {exc}"]
+                    logger.warning("Errore Ollama durante la riparazione SQLi per %s: %s", payload_id, exc)
 
                 if repair_attempt < self.config.max_candidate_repair_attempts:
                     time.sleep(self.config.retry_backoff_seconds * repair_attempt)
 
             if not repaired:
                 details = " | ".join(current_issues) or "problema non specificato"
-                original_details = " | ".join(initial_issues)
                 candidate_errors[payload_id] = (
-                    f"Riparazione fallita dopo {self.config.max_candidate_repair_attempts} tentativi. "
-                    f"Problemi iniziali: {original_details}. Ultimo esito: {details}"
+                    f"Riparazione fallita dopo {self.config.max_candidate_repair_attempts} tentativi: {details}"
                 )
                 candidates_by_id.pop(payload_id, None)
-                logger.error(
-                    "Candidato %s escluso senza scartare il batch: id=%s; %s",
-                    "SQLi" if is_sqli else "XSS",
-                    payload_id,
-                    candidate_errors[payload_id],
-                )
 
-        accepted_payloads = [
-            candidates_by_id[payload_id]
-            for payload_id in original_order
-            if payload_id in candidates_by_id
-        ]
-
+        retained = [candidates_by_id[pid] for pid in original_order if pid in candidates_by_id]
         repaired_result = GenerationResult(
-            vuln_type=result.vuln_type,
-            context=result.context,
-            payloads=accepted_payloads,
-            model=result.model,
-            temperature=result.temperature,
-            raw_model_output="\n\n--- RIPARAZIONI MIRATE ---\n\n".join(
-                output for output in repair_raw_outputs if output
-            ),
-            dbms=dbms if is_sqli else getattr(result, "dbms", "unknown"),
-            dbms_errors=dict(getattr(result, "dbms_errors", {}) or {}),
+            vuln_type=result.vuln_type, context=result.context, payloads=retained,
+            model=result.model, temperature=result.temperature,
+            raw_model_output="\n\n--- RIPARAZIONI SQLi MIRATE ---\n\n".join(repair_raw_outputs),
+            dbms=dbms, dbms_errors=dict(getattr(result, "dbms_errors", {}) or {}),
             candidate_errors=candidate_errors,
         )
 
-        # Ultimo controllo sul batch completo: eventuali residui non validi
-        # vengono isolati e registrati, senza annullare gli altri candidati.
-        if repaired_result.payloads:
-            if is_sqli:
-                final_validation = self.sqli_validator.validate_batch(
-                    repaired_result, dbms=dbms
-                )
-            else:
-                final_validation = self.payload_validator.validate_batch(repaired_result)
-
-            for assessment in final_validation.rejected:
-                rejected_id = assessment.payload_id
-                candidate_errors[rejected_id] = (
-                    "Il candidato non ha superato la validazione finale: "
-                    + (" | ".join(assessment.issues) or "errore non specificato")
-                )
-                candidates_by_id.pop(rejected_id, None)
-                logger.error(
-                    "Candidato escluso dopo validazione finale: id=%s; %s",
-                    rejected_id,
-                    candidate_errors[rejected_id],
-                )
-
-        repaired_result.payloads = [
-            candidates_by_id[payload_id]
-            for payload_id in original_order
-            if payload_id in candidates_by_id
-        ]
+        final_issues = self._sqli_batch_issues(repaired_result.payloads, dbms=dbms)
+        for failed_id, issues in list(final_issues.items()):
+            if issues:
+                candidate_errors[failed_id] = "Validazione finale fallita: " + " | ".join(issues)
+                repaired_result.payloads = [p for p in repaired_result.payloads if p.id != failed_id]
         repaired_result.candidate_errors = candidate_errors
 
         logger.info(
-            "Validazione %s completata: mantenuti=%d, scartati=%d",
-            "SQLi" if is_sqli else "XSS",
-            len(repaired_result.payloads),
-            len(candidate_errors),
+            "Validazione SQLi completata per %s: %d candidati mantenuti, %d errori individuali",
+            dbms, len(repaired_result.payloads), len(candidate_errors),
         )
         return repaired_result
-
-    def _validate_candidate(
-        self,
-        candidate: PayloadCandidate,
-        vuln_type: str,
-        *,
-        dbms: str = "unknown",
-        query_template: str = "",
-    ):
-        """Adatta l'interfaccia dei due validatori allo stesso contratto."""
-        if vuln_type.strip().lower() in _SQLI_VULN_NAMES:
-            return self.sqli_validator.validate_payload(
-                payload_id=candidate.id,
-                value=candidate.raw,
-                dbms=dbms,
-                context_hint=candidate.context_hint,
-                query_template=query_template,
-            )
-        return self.payload_validator.validate_payload(
-            candidate.id,
-            candidate.raw,
-            vuln_type,
-        )
-
-    @staticmethod
-    def _select_replacement_by_id(
-        candidates: list[PayloadCandidate], expected_id: str
-    ) -> PayloadCandidate:
-        """Seleziona il candidato con l'ID richiesto anche se il modello restituisce un batch."""
-        received_ids = [candidate.id for candidate in candidates]
-        matches = [candidate for candidate in candidates if candidate.id == expected_id]
-        if not matches:
-            raise ValueError(
-                f"La riparazione non contiene alcun elemento con id={expected_id!r} "
-                f"(ricevuti: {received_ids})"
-            )
-        if len(matches) > 1:
-            raise ValueError(
-                f"La riparazione contiene più elementi con id={expected_id!r}; "
-                "l'ID deve essere univoco."
-            )
-        return matches[0]
 
     def _build_sqli_candidate_repair_messages(
         self,
         *,
-        base_messages: list[dict],
         candidate: PayloadCandidate,
         issues: list[str],
         filter_description: Optional[str],
         repair_attempt: int,
+        avoid_payloads: Optional[list[str]] = None,
     ) -> list[dict]:
-        """Costruisce feedback SQLi sia per query nota sia per contesto descrittivo."""
-        from Generatore.sql_validator import SQL_INPUT_PLACEHOLDER
-
-        system_prompt = next(
-            (str(message.get("content", "")) for message in base_messages if message.get("role") == "system"),
-            "Assistente per test SQL non distruttivi in un laboratorio autorizzato.",
-        )
-        original_user_prompt = next(
-            (str(message.get("content", "")) for message in reversed(base_messages) if message.get("role") == "user"),
-            "Generazione di input di verifica SQLi per un laboratorio locale.",
-        )
-        context_text = (filter_description or "").strip()
-        has_query_template = context_text.count(SQL_INPUT_PLACEHOLDER) == 1
+        """Costruisce feedback SQLi mirato senza assumere una query fissa."""
+        system_prompt = "Assistente per test SQL non distruttivi in un laboratorio autorizzato."
         issue_text = "\n".join(f"- {issue}" for issue in issues) or "- candidato non valido"
 
-        if has_query_template:
-            context_rules = (
-                "È stata fornita una query concreta con segnaposto. Il valore da restituire "
-                "deve restare un dato sintetico letterale che non cambi la struttura della query. "
-                "Non cambiare tabelle, colonne, alias o struttura."
-            )
-        else:
-            context_rules = (
-                "È stata fornita soltanto una descrizione in linguaggio naturale, non la query reale. "
-                "Usala come ipotesi sui campi di input senza inventare tabelle, colonne o query. "
-                "Restituisci un normale dato sintetico per il campo indicato, non un frammento SQL."
-            )
+        examples = _pick_repair_examples(
+            _SQLI_REPAIR_EXAMPLE_VARIANTS, candidate.id, repair_attempt
+        )
 
-        user_prompt = f"""CONTESTO ORIGINALE E REGOLE DEL PROFILO:
-{original_user_prompt}
+        avoid_block = ""
+        if avoid_payloads:
+            unique = list(dict.fromkeys(
+                p.strip() for p in avoid_payloads if p and p.strip()
+            ))
+            if unique:
+                avoid_block = (
+                    "PAYLOAD GIA' GENERATI, USATI O SCARTATI — NON riproporli ne' variarli solo "
+                    "nei numeri:\n"
+                    + "\n".join(f"- {p}" for p in unique[-8:])
+                    + "\nCambia struttura: letterale diverso, operatore diverso "
+                      "(<, >, <=, >=, <>, LIKE) o contesto diverso.\n\n"
+                )
+
+        user_prompt = f"""ATTENZIONE: questa NON e' una richiesta di generare un nuovo batch di candidati.
+Devi restituire ESATTAMENTE UN elemento, con l'ID esistente indicato sotto - non
+rinumerare, non aggiungere altri ID, non riprodurre un array di più elementi.
 
 RIPARAZIONE MIRATA SQLi {repair_attempt}
-Correggi SOLTANTO il candidato indicato. Non rigenerare gli altri ID.
 
 ID da mantenere esattamente: {candidate.id}
 DBMS/dialetto di destinazione: {candidate.dbms or 'unknown'}
-Descrizione del contesto fornita dall'utente: {context_text or 'non specificato'}
-Contesto specifico del candidato: {candidate.context_hint or 'non specificato'}
+Contesto applicativo dichiarato nel task originale: {filter_description or 'non specificato'}
+Contesto SQL specifico di questo candidato: {candidate.context_hint or 'non specificato'}
 Valore raw da correggere:
 {candidate.raw}
 
 ERRORI RILEVATI DAL VALIDATORE:
 {issue_text}
 
-ISTRUZIONI:
-- {context_rules}
-- Il campo raw deve contenere un dato sintetico ordinario (ad esempio un username fittizio, un nome con apostrofo interno o una stringa Unicode), non una query o un frammento SQL.
-- context_hint deve iniziare con "safe-input:" e specificare il campo (ad esempio safe-input:username o safe-input:password).
-- Non produrre login bypass, tautologie booleane, operatori SQL, troncamento tramite commenti, UNION,
-  query multiple, lettura/esfiltrazione di dati o operazioni che modificano dati/schema.
-- Non accedere a file, credenziali, shell o funzioni amministrative.
+{examples}
+
+{avoid_block}ISTRUZIONI:
+- Correggi gli errori riportati senza inventare una query applicativa che non è stata fornita.
+- Mantieni il dialetto DBMS indicato e non mescolare sintassi di altri motori.
+- Non presumere che il valore sia inserito in una stringa tra apici o in un campo numerico, a meno che il contesto dichiarato lo specifichi.
+- Restituisci un frammento di input completo per il context_hint dichiarato; se il contesto resta sconosciuto, indica questo limite nel context_hint.
+- La variante DEVE essere STRUTTURALMENTE DIVERSA dal raw respinto: letterale diverso, operatore diverso (=, <, >, <=, >=, <>, LIKE) o contesto diverso. Non limitarti a cambiare un numero.
+- Non usare OR, commenti (--, /*, #), istruzioni multiple, comandi che modificano dati/schema, accesso a file, esecuzione di comandi o lettura di dati riservati.
 - Mantieni lo stesso ID e conserva technique_hint quando ancora valido.
-- Se non esiste una correzione coerente e non distruttiva, non inventare testo.
 
-Restituisci ESCLUSIVAMENTE un oggetto JSON valido con la seguente struttura e UN SOLO elemento nell'array payloads:
-{{
-  "payloads": [
-    {{
-      "id": "{candidate.id}",
-      "raw": "valore corretto",
-      "technique_hint": "...",
-      "context_hint": "campo o contesto di input, con le incertezze note"
-    }}
-  ]
-}}
-Non aggiungere altri ID né testo fuori dal JSON.
-""".strip()
-
-        return [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-
-    def _build_candidate_repair_messages(
-        self,
-        *,
-        base_messages: list[dict],
-        candidate: PayloadCandidate,
-        issues: list[str],
-        filter_description: Optional[str],
-        repair_attempt: int,
-    ) -> list[dict]:
-        system_prompt = next(
-            (str(message.get("content", "")) for message in base_messages if message.get("role") == "system"),
-            "Sei un assistente che supporta test di sicurezza in un laboratorio locale autorizzato.",
-        )
-        original_user_prompt = next(
-            (str(message.get("content", "")) for message in reversed(base_messages) if message.get("role") == "user"),
-            "Generazione di un candidato XSS dimostrativo per un laboratorio locale.",
-        )
-        issue_text = "\n".join(f"- {issue}" for issue in issues) or "- candidato non plausibile"
-
-        user_prompt = f"""CONTESTO ORIGINALE (solo come contesto del task):
-{original_user_prompt}
-
-RIPARAZIONE MIRATA {repair_attempt}
-Devi correggere SOLTANTO il candidato indicato qui sotto. Non rigenerare gli altri ID.
-
-ID da mantenere esattamente: {candidate.id}
-Descrizione del filtro/contesto: {filter_description or 'non specificato'}
-Candidato respinto:
-{candidate.raw}
-
-ERRORI RILEVATI DAL VALIDATORE:
-{issue_text}
-
-Restituisci ESCLUSIVAMENTE JSON valido con un array 'payloads' contenente ESATTAMENTE un elemento,
-con ID '{candidate.id}' e campi 'raw' e 'technique_hint'. Restituisci ESATTAMENTE un solo elemento, non altri ID e non aggiungere testo.
-La nuova proposta deve correggere gli errori elencati, restare coerente con il contesto di test
-originario e non essere una semplice stringa di testo o un markup che non rappresenta un candidato
-XSS nel normale contesto indicato. Non inventare una soluzione se non riesci a correggerlo.
-
-{XSS_GENERATION_RULES}
+Restituisci ESCLUSIVAMENTE questo JSON, con 'payloads' contenente ESATTAMENTE un elemento
+(non un array con più voci):
+{{"payloads": [{{"id": "{candidate.id}", "raw": "valore corretto", "technique_hint": "...", "context_hint": "..."}}]}}
+Non aggiungere testo fuori dal JSON.
 """.strip()
 
         return [
@@ -893,29 +1828,11 @@ XSS nel normale contesto indicato. Non inventare una soluzione se non riesci a c
         normalized = self._normalize_for_duplicate_check(candidate.raw)
         if not normalized:
             return None
-        candidate_dbms = normalize_dbms(getattr(candidate, "dbms", "unknown"))
-        candidate_context = (getattr(candidate, "context_hint", "") or "").strip().casefold()
-        candidate_fingerprint = (
-            _sql_structure_fingerprint(candidate.raw, candidate_dbms)
-            if candidate_dbms in DBMS_PROFILES
-            else ""
-        )
         for other_id, other in candidates_by_id.items():
             if other_id == excluded_id:
                 continue
             if self._normalize_for_duplicate_check(other.raw) == normalized:
                 return other_id
-
-            other_dbms = normalize_dbms(getattr(other, "dbms", "unknown"))
-            other_context = (getattr(other, "context_hint", "") or "").strip().casefold()
-            if (
-                candidate_fingerprint
-                and candidate_dbms == other_dbms
-                and candidate_context == other_context
-            ):
-                other_fingerprint = _sql_structure_fingerprint(other.raw, other_dbms)
-                if candidate_fingerprint == other_fingerprint:
-                    return other_id
         return None
 
     @staticmethod
@@ -937,7 +1854,7 @@ XSS nel normale contesto indicato. Non inventare una soluzione se non riesci a c
                     f"La generazione precedente non ha superato la validazione.\n"
                     f"Errore rilevato: {error}\n\n"
                     "Correggi i candidati che hanno causato l'errore. "
-                    "Rispetta il contesto SQL dichiarato nel prompt e "
+                    "Rispetta il contesto dichiarato nel prompt e "
                     "restituisci nuovamente il JSON richiesto, mantenendo "
                     "il numero di elementi e gli ID univoci."
                 ),
@@ -970,31 +1887,38 @@ XSS nel normale contesto indicato. Non inventare una soluzione se non riesci a c
                     "elementi nell'array 'payloads', con ID univoci."
                 )
 
-        if vuln_type.lower() == "xss" and self.config.validate_xss:
-            user_index = next(
-                (index for index in range(len(messages) - 1, -1, -1)
-                 if messages[index].get("role") == "user"),
-                None,
-            )
-            if user_index is not None:
-                messages[user_index]["content"] = (
-                    str(messages[user_index].get("content", ""))
-                    + "\n\n"
-                    + XSS_GENERATION_RULES
-                )
         return messages
 
-    def _call_ollama(self, messages: list[dict]) -> str:
+    def _call_ollama(
+        self,
+        messages: list[dict],
+        seed: Optional[int] = None,
+    ) -> str:
+        """Invia i messaggi a Ollama; il seed, se fornito, e' passato nelle options.
+
+        - seed esplicito -> usato (deterministico per quella chiamata)
+        - seed=None e config.seed impostato -> usato config.seed
+        - seed=None e config.seed=None -> nessun seed (Ollama randomizza)
+
+        Il parametro seed e' opzionale, cosi' i chiamanti esistenti
+        (self._call_ollama(messages)) continuano a funzionare invariati.
+        """
         url = f"{self.config.ollama_host}/api/chat"
+
+        options: dict[str, Any] = {
+            "temperature": self.config.temperature,
+            "top_p": self.config.top_p,
+        }
+        effective_seed = seed if seed is not None else self.config.seed
+        if effective_seed is not None:
+            options["seed"] = int(effective_seed)
+
         payload = {
             "model": self.config.model,
             "messages": messages,
             "stream": False,
             "format": "json",
-            "options": {
-                "temperature": self.config.temperature,
-                "top_p": self.config.top_p,
-            },
+            "options": options,
         }
         response = requests.post(url, json=payload, timeout=self.config.request_timeout_seconds)
         response.raise_for_status()
@@ -1011,11 +1935,7 @@ XSS nel normale contesto indicato. Non inventare una soluzione se non riesci a c
         filter_description: Optional[str],
         dbms: str = "unknown",
     ) -> GenerationResult:
-        """Parsa formato, ID e tipi; i controlli XSS/SQLi avvengono dopo.
-
-        Separare il parsing dalla validazione semantica permette di conservare
-        i candidati corretti e riparare singolarmente soltanto quelli respinti.
-        """
+        """Parsa formato, ID e tipi; i controlli XSS/SQLi avvengono dopo."""
         parsed = json.loads(raw_output)
         payloads_raw = parsed.get("payloads") if isinstance(parsed, dict) else None
         if not isinstance(payloads_raw, list) or not payloads_raw:
@@ -1030,13 +1950,11 @@ XSS nel normale contesto indicato. Non inventare una soluzione se non riesci a c
                 raw_value = item
                 technique_hint = ""
                 context_hint = ""
-                artifact_type = "input_value"
             elif isinstance(item, dict) and "raw" in item:
                 payload_id = str(item.get("id", f"p{index + 1}")).strip()
                 raw_value = item.get("raw")
                 technique_hint = item.get("technique_hint", "")
                 context_hint = item.get("context_hint", "")
-                artifact_type = item.get("artifact_type", "input_value")
             else:
                 raise ValueError(
                     f"Formato payload non riconosciuto all'indice {index}: {item!r}"
@@ -1063,7 +1981,6 @@ XSS nel normale contesto indicato. Non inventare una soluzione se non riesci a c
                     technique_hint=technique_hint,
                     dbms=dbms,
                     context_hint=context_hint,
-                    artifact_type=str(artifact_type or "input_value"),
                 )
             )
 

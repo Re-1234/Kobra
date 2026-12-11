@@ -1,4 +1,12 @@
-"""Coordina generazione, validazione, pianificazione, offuscamento e report."""
+"""Coordina generazione, validazione, pianificazione, offuscamento e report.
+
+I payload XSS vengono offuscati con le tecniche reali (case-mixing,
+attribute-usage, encoding, template-literal, concatenation) applicate al
+markup/script effettivo del payload. In questa build l'offuscamento SQLi
+resta disattivato (vedi ObfuscatorAgent.obfuscate): i candidati SQLi restano
+disponibili per la generazione e i controlli statici, ma non ricevono varianti
+testuali di elusione filtri.
+"""
 
 from __future__ import annotations
 
@@ -17,17 +25,38 @@ from Offuscatore.techinique_planner import (
     build_technique_plan,
     normalise_technique_name,
 )
-from Generatore.sql_validator import DBMS_PROFILES, SQL_INPUT_PLACEHOLDER, normalize_dbms
+from Generatore.sql_validator import DBMS_PROFILES, normalize_dbms
+
+try:
+    from Generatore.context_analyzer import analyze_application_context
+except ImportError:
+    from Generatore.Context_analyzer import analyze_application_context
 
 logger = logging.getLogger(__name__)
 MODELLO = "llama3.2"
 
 _TECHNIQUE_DESCRIPTIONS = {
-    "case-mixing": "variazione del case nei token SQL/HTML compatibili, senza alterare identificatori case-sensitive",
-    "attribute-usage": "uso di attributi HTML quando il payload XSS contiene un contesto compatibile",
-    "encoding": "rappresentazione codificata reversibile di caratteri supportati dal contesto",
-    "template-literal": "uso di template literal in un contesto JavaScript compatibile",
-    "concatenation": "concatenazione di stringhe in un contesto JavaScript compatibile",
+    "case-mixing": (
+        "alternanza del case su PIU' lettere (non una sola) di un nome di tag o attributo HTML "
+        "gia' presente, es. onmousemove -> OnMoUsEmOvE; se nel payload sono presenti sia un tag "
+        "sia un attributo, alternane il case su ENTRAMBI, non solo su uno; varia lo schema di "
+        "alternanza da un payload all'altro invece di ripetere sempre lo stesso pattern; una "
+        "sola lettera alternata e' un'evasione troppo debole contro un filtro case-insensitive "
+        "anche semplice"
+    ),
+    "attribute-usage": "sostituzione del tag <script> con un tag non-script che usa un event handler HTML (onload, onerror, onclick, ecc.)",
+    "encoding": (
+        "codifica reversibile (entity HTML decimale/esadecimale, o escape unicode JavaScript "
+        "solo per identificatori mai per numeri) applicata a un IDENTIFICATORE INTERO di almeno "
+        "2 caratteri dentro il codice JavaScript o i valori testuali (es. l'intera parola "
+        "'alert', non solo la prima lettera) e, se presente subito dopo, anche a un eventuale "
+        "argomento numerico (es. 'alert(1)' -> anche l'1 va codificato); varia lo schema di "
+        "codifica da un payload all'altro invece di usare sempre lo stesso; MAI ai delimitatori "
+        "di tag e MAI agli apici (' \") o ai backtick (`), che devono restare letterali per "
+        "permettere a concatenation/template-literal di trovare la stringa da trasformare"
+    ),
+    "template-literal": "uso di template literal (backtick) al posto di stringhe singole/doppie in un contesto JavaScript compatibile",
+    "concatenation": "concatenazione di stringhe (operatore +) in un contesto JavaScript compatibile",
 }
 
 
@@ -50,24 +79,40 @@ def _prompt_builder_offuscamento(
     payload = payloads[0]
     system = (
         "Agisci come assistente per test di sicurezza in un laboratorio locale autorizzato. "
-        "Devi trasformare il valore di test applicando esclusivamente la tecnica assegnata. "
-        "Mantieni l'ID, il DBMS e il contesto dichiarato. Non aggiungere operazioni, "
-        "destinazioni o comportamenti diversi da quelli presenti. Restituisci esclusivamente JSON valido."
+        "Devi trasformare il payload XSS applicando esclusivamente la tecnica assegnata, "
+        "mantenendo il comportamento JavaScript dimostrativo del payload originale. "
+        "Mantieni l'ID. Non aggiungere comportamenti diversi da quelli presenti. "
+        "Restituisci esclusivamente JSON valido."
     )
-    dbms_text = payload.dbms if payload.dbms and payload.dbms != "unknown" else "non specificato"
     context_text = payload.context_hint or "non specificato"
     user = (
         f"ID: {payload.id}\n"
-        f"DBMS di riferimento: {dbms_text}\n"
         f"Contesto dichiarato: {context_text}\n"
-        f"Valore da trasformare: {json.dumps(payload.raw, ensure_ascii=False)}\n\n"
+        f"Payload da trasformare: {json.dumps(payload.raw, ensure_ascii=False)}\n\n"
         f"Tecnica assegnata: {technique}.\n"
         f"Descrizione: {_TECHNIQUE_DESCRIPTIONS[technique]}.\n\n"
-        "Applica solo questa tecnica e conserva il significato previsto del valore. "
-        "Per SQLi non cambiare dialetto DBMS e non inventare un contesto di query. "
-        "Non introdurre comandi che modificano dati o schema, accesso a file, "
-        "esecuzione di comandi o lettura di dati riservati. Se la tecnica non è applicabile, "
-        "dichiaralo senza inventare una trasformazione.\n\n"
+        "Applica solo questa tecnica, mantenendo il payload eseguibile e riconoscibile come XSS. "
+        "Non rimuovere il trigger JavaScript dimostrativo. Non introdurre host esterni, "
+        "esfiltrazione o comportamenti distruttivi. JavaScript e' case-sensitive: non alterare "
+        "la capitalizzazione di identificatori o funzioni JavaScript durante case-mixing.\n\n"
+        "REGOLE AGGIUNTIVE IMPORTANTI:\n"
+        "- La trasformazione deve essere SOSTANZIALE, non il minimo indispensabile: per "
+        "case-mixing alterna il case di PIU' lettere dell'identificativo (non una sola), e se nel "
+        "payload compaiono sia un tag sia un attributo HTML alternane il case su ENTRAMBI; per "
+        "encoding codifica un IDENTIFICATORE INTERO di almeno 2 caratteri (es. tutta la parola "
+        "'alert'), non un solo carattere, e se subito dopo c'e' un argomento numerico (es. il "
+        "'1' in alert(1)) codifica anche quello con un'entita' HTML. NON codificare MAI gli "
+        "apici (' \") o i backtick (`): se erano caratteri letterali nell'originale devono "
+        "restare letterali, perche' altre tecniche (concatenation, template-literal) li usano "
+        "per individuare la stringa da trasformare.\n"
+        "- NON ripetere sempre lo stesso identico schema di trasformazione: varia lo schema di "
+        "alternanza del case e lo schema di encoding (entita' decimale, esadecimale o escape "
+        "unicode JavaScript) da un payload all'altro.\n"
+        "- Se l'attributo HTML del payload originale non ha le virgolette (es. onclick=alert(1)), "
+        "puoi aggiungere apici dritti (\") attorno al valore se la trasformazione lo richiede, ma "
+        "senza alterare il nome dell'attributo.\n"
+        "- Usa SOLO apici dritti (' oppure \"): non usare mai apici tipografici (' ' \" \") o "
+        "trattini speciali (— –) al posto di lettere, apici o parti del nome di un tag/attributo.\n\n"
         "Rispondi ESCLUSIVAMENTE con questo JSON, con un solo elemento:\n"
         "{\"obfuscated\":[{\"original_id\":\""
         + payload.id
@@ -96,40 +141,24 @@ def orchestra(
     dbms: str = "all",
 ) -> dict:
     """Pipeline Kobra; per SQLi genera un batch per ciascun DBMS richiesto."""
-    if vuln_type.strip().lower() in {"sqli", "sql-injection", "sql_injection"}:
-        context_text = (filter_description or "").strip()
-        if not context_text:
+    context_analysis = None
+    generator_context = filter_description
+    is_sqli = vuln_type.strip().lower() in {"sqli", "sql-injection", "sql_injection"}
+    if is_sqli:
+        if not (filter_description or "").strip():
             return {
                 "rifiutato": True,
-                "motivo_rifiuto": (
-                    "Per SQLi devi descrivere il contesto applicativo e gli input da testare. "
-                    "La query SQL completa è facoltativa: puoi fornirla con un solo "
-                    f"segnaposto {SQL_INPUT_PLACEHOLDER!r} per ottenere una verifica più precisa."
-                ),
+                "motivo_rifiuto": "Per SQLi descrivi il contesto applicativo e i campi di input da verificare.",
                 "generazione": None,
                 "piano_tecniche": None,
                 "offuscamento": None,
             }
-        if SQL_INPUT_PLACEHOLDER in context_text and context_text.count(SQL_INPUT_PLACEHOLDER) != 1:
-            return {
-                "rifiutato": True,
-                "motivo_rifiuto": (
-                    f"La query opzionale deve contenere esattamente un segnaposto "
-                    f"{SQL_INPUT_PLACEHOLDER!r}. In alternativa, inserisci una descrizione "
-                    "in linguaggio naturale del contesto applicativo."
-                ),
-                "generazione": None,
-                "piano_tecniche": None,
-                "offuscamento": None,
-            }
-        if normalize_dbms(dbms) == "unknown":
-            return {
-                "rifiutato": True,
-                "motivo_rifiuto": "Il profilo unknown non consente un controllo sintattico per dialetto. Seleziona un DBMS specifico oppure all.",
-                "generazione": None,
-                "piano_tecniche": None,
-                "offuscamento": None,
-            }
+        context_analysis = analyze_application_context(filter_description)
+        generator_context = (
+            f"DESCRIZIONE FORNITA DALL'UTENTE:\n{filter_description.strip()}\n\n"
+            "ANALISI STRUTTURATA DEL CONTEXT ANALYZER (fatti e ipotesi separati):\n"
+            + context_analysis.to_prompt_text()
+        )
 
     gen_config = generator_config or GeneratorAgentConfig(
         model=MODELLO,
@@ -139,15 +168,20 @@ def orchestra(
     generator = GeneratorAgent(gen_config, prompt_builder=generator_prompt_builder)
 
     try:
-        if vuln_type.strip().lower() in {"sqli", "sql-injection", "sql_injection"}:
+        if is_sqli:
             dbms = normalize_dbms(dbms)
         else:
             dbms = "unknown"
         generation_result: GenerationResult = generator.generate(
             vuln_type,
-            filter_description,
+            generator_context,
             dbms=dbms,
         )
+        # Il report conserva la descrizione originale, mentre il prompt ha ricevuto
+        # anche la specifica strutturata prodotta dal ContextAnalyzer.
+        generation_result.context = filter_description or ""
+        if context_analysis is not None:
+            generation_result.context_analysis = context_analysis.to_dict()
     except (RuntimeError, ValueError) as exc:
         logger.warning("Generazione fallita per vuln_type=%s: %s", vuln_type, exc)
         return {
@@ -158,10 +192,18 @@ def orchestra(
             "offuscamento": None,
         }
 
-    candidate_techniques = {
-        payload.id: applicable_techniques(payload, vuln_type)
-        for payload in generation_result.payloads
-    }
+    # L'offuscamento SQLi resta disattivato (vedi ObfuscatorAgent.obfuscate):
+    # i candidati restano nella generazione e nei controlli statici, ma senza
+    # piano di tecniche. L'XSS invece riceve il piano reale.
+    if is_sqli:
+        candidate_techniques = {
+            payload.id: [] for payload in generation_result.payloads
+        }
+    else:
+        candidate_techniques = {
+            payload.id: applicable_techniques(payload, vuln_type)
+            for payload in generation_result.payloads
+        }
 
     if technique_hint:
         manual_names = [
@@ -199,19 +241,14 @@ def orchestra(
         prompt_builder=obfuscation_prompt_builder,
     )
     if generation_result.payloads:
+        # Per SQLi il piano e' vuoto: obfuscate_each registra i candidati
+        # come non trasformati, senza invocare il modello.
         obfuscation_result = obfuscator.obfuscate_each(
             generation_result,
             technique_plan=technique_plan,
         )
     else:
-        # Se nessun DBMS ha prodotto candidati, la pipeline non deve fermarsi:
-        # il report finale deve comunque mostrare tutti i profili e i relativi errori.
-        obfuscation_result = ObfuscationResult(
-            vuln_type=vuln_type,
-            items=[],
-            skipped_payloads=[],
-            failure_reasons={},
-        )
+        obfuscation_result = ObfuscationResult(vuln_type=vuln_type)
 
     report_file = write_result_report(
         generation_result,
@@ -254,18 +291,14 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, handlers=[console_handler, file_handler], force=True)
 
     vulnerability_type = input("Tipo di vulnerabilità (xss / sqli / cmd_injection): ").strip()
+    filter_desc = input("Descrivi il contesto applicativo e i campi di input da verificare: ").strip() or None
+
     selected_dbms = "all"
     if vulnerability_type.strip().lower() in {"sqli", "sql-injection", "sql_injection"}:
-        filter_desc = input(
-            "Descrivi il contesto applicativo e gli input da testare "
-            f"(oppure inserisci una query SQL con un solo {SQL_INPUT_PLACEHOLDER} facoltativo): "
-        ).strip() or None
         dbms_input = input(
-            "DBMS da testare (all / mysql / postgresql / sqlite / sqlserver) [all]: "
+            "DBMS da testare (all / mysql / postgresql / sqlite / sqlserver / unknown) [all]: "
         ).strip()
         selected_dbms = normalize_dbms(dbms_input or "all")
-    else:
-        filter_desc = input("Descrizione del filtro/contesto (vuoto se nessuno): ").strip() or None
 
     result = orchestra(
         vulnerability_type,
@@ -281,8 +314,7 @@ if __name__ == "__main__":
     else:
         generation = result["generazione"]
         obfuscation = result["offuscamento"]
-        generated_label = "Codici SQL generati" if vulnerability_type.strip().lower() in {"sqli", "sql-injection", "sql_injection"} and any(getattr(p, "artifact_type", "") == "sql_statement" for p in generation.payloads) else "Payload generati"
-        print(f"\n{generated_label}: {len(generation.payloads)}")
+        print(f"\nPayload generati: {len(generation.payloads)}")
         if generation.dbms_errors:
             print("Profili DBMS non generati:")
             for profile, reason in generation.dbms_errors.items():
