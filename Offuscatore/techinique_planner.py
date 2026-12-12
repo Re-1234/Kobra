@@ -18,6 +18,10 @@ TECHNIQUES: tuple[str, ...] = (
     "encoding",
     "template-literal",
     "concatenation",
+    # Tecniche specifiche SQLi (inapplicabili all'XSS: applicable_techniques
+    # non le propone mai per vuln_type=xss, quindi l'XSS resta invariato).
+    "inline-comment",
+    "whitespace",
 )
 TECHNIQUE_APPLICATION_ORDER: tuple[str, ...] = (
     "case-mixing",
@@ -29,6 +33,11 @@ TECHNIQUE_APPLICATION_ORDER: tuple[str, ...] = (
     # trasformare e falliscono sistematicamente nei cicli di riparazione.
     "concatenation",
     "template-literal",
+    # SQLi: commenti e whitespace prima di encoding. encoding resta ultimo
+    # anche per SQLi, cosi' opera sul testo gia' trasformato e la validazione
+    # avviene sulla forma decodificata (il web server decodifica prima di SQL).
+    "inline-comment",
+    "whitespace",
     "encoding",
 )
 
@@ -41,6 +50,14 @@ _ALIASES = {
     "template literal": "template-literal",
     "template_literal": "template-literal",
     "string-concatenation": "concatenation",
+    "inline comment": "inline-comment",
+    "inline_comment": "inline-comment",
+    "comment": "inline-comment",
+    "comments": "inline-comment",
+    "white space": "whitespace",
+    "white-space": "whitespace",
+    "white_space": "whitespace",
+    "spacing": "whitespace",
 }
 
 _XSS_EVENT_HANDLER_RE = re.compile(
@@ -53,6 +70,14 @@ _XSS_SCRIPT_BODY_RE = re.compile(
 )
 _XSS_JS_STRING_RE = re.compile(r"(?:'[^'\n]*'|\"[^\"\n]*\")")
 _CMD_SEPARATOR_RE = re.compile(r"(?:&&|\|\||[;&|`$])")
+# Parole chiave SQL usate per decidere se un frammento ha struttura su cui
+# agganciare case-mixing / commenti inline.
+_SQL_KEYWORD_RE = re.compile(
+    r"\b(and|or|union|select|where|null|not|is|like|between|in|exists|case|"
+    r"when|then|having|order|by|group|from|as|limit|offset|true|false|"
+    r"distinct|join|on|asc|desc)\b",
+    re.IGNORECASE,
+)
 
 
 def normalise_technique_name(name: str) -> str:
@@ -117,8 +142,24 @@ def applicable_techniques(payload: Any, vuln_type: str = "xss") -> list[str]:
             result.append("concatenation")
 
     elif kind in {"sqli", "sql-injection", "sql_injection"}:
-        # L'offuscamento SQLi resta disattivato in questa build.
-        return []
+        # Tecniche SQLi: trasformazioni lessicali che il SQLiValidator continua
+        # ad accettare (il masker neutralizza i commenti, la struttura e'
+        # riconosciuta case-insensitive) oppure che restano valide sulla forma
+        # decodificata (encoding). Si propongono in base alla struttura.
+        has_keyword = bool(_SQL_KEYWORD_RE.search(raw))
+        has_space = " " in raw
+        if has_keyword:
+            result.append("case-mixing")
+        # Un commento /**/ si puo' inserire se c'e' un confine tra token
+        # (una keyword o uno spazio) su cui agganciarlo.
+        if has_keyword or has_space:
+            result.append("inline-comment")
+        # whitespace alternativo richiede almeno uno spazio letterale da sostituire.
+        if has_space:
+            result.append("whitespace")
+        # encoding: serve almeno una lettera o uno spazio da percent-encodare.
+        if re.search(r"[A-Za-z ]", raw):
+            result.append("encoding")
 
     elif kind in {"cmd_injection", "command-injection", "command_injection"}:
         if _CMD_SEPARATOR_RE.search(raw):

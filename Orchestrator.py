@@ -2,10 +2,10 @@
 
 I payload XSS vengono offuscati con le tecniche reali (case-mixing,
 attribute-usage, encoding, template-literal, concatenation) applicate al
-markup/script effettivo del payload. In questa build l'offuscamento SQLi
-resta disattivato (vedi ObfuscatorAgent.obfuscate): i candidati SQLi restano
-disponibili per la generazione e i controlli statici, ma non ricevono varianti
-testuali di elusione filtri.
+markup/script effettivo del payload. I payload SQLi vengono offuscati con
+trasformazioni lessicali deterministiche (case-mixing delle keyword, commenti
+inline /**/, whitespace alternativo, percent-encoding), ciascuna verificata
+contro il SQLiValidator sulla forma decodificata prima di essere accettata.
 """
 
 from __future__ import annotations
@@ -192,18 +192,14 @@ def orchestra(
             "offuscamento": None,
         }
 
-    # L'offuscamento SQLi resta disattivato (vedi ObfuscatorAgent.obfuscate):
-    # i candidati restano nella generazione e nei controlli statici, ma senza
-    # piano di tecniche. L'XSS invece riceve il piano reale.
-    if is_sqli:
-        candidate_techniques = {
-            payload.id: [] for payload in generation_result.payloads
-        }
-    else:
-        candidate_techniques = {
-            payload.id: applicable_techniques(payload, vuln_type)
-            for payload in generation_result.payloads
-        }
+    # Sia XSS sia SQLi ricevono il piano reale delle tecniche candidate.
+    # Per SQLi l'ObfuscatorAgent applica trasformazioni lessicali deterministiche
+    # (case-mixing keyword, commenti inline /**/, whitespace alternativo,
+    # percent-encoding) verificate contro il SQLiValidator sulla forma decodificata.
+    candidate_techniques = {
+        payload.id: applicable_techniques(payload, vuln_type)
+        for payload in generation_result.payloads
+    }
 
     if technique_hint:
         manual_names = [
@@ -241,8 +237,6 @@ def orchestra(
         prompt_builder=obfuscation_prompt_builder,
     )
     if generation_result.payloads:
-        # Per SQLi il piano e' vuoto: obfuscate_each registra i candidati
-        # come non trasformati, senza invocare il modello.
         obfuscation_result = obfuscator.obfuscate_each(
             generation_result,
             technique_plan=technique_plan,

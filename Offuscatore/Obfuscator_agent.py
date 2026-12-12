@@ -37,6 +37,7 @@ from Offuscatore.techinique_planner import (
 from Generatore.sql_validator import SQLiValidator
 from Offuscatore.Xss_obfuscation_lib import (
     _detect_techniques,
+    _deterministic_sqli_fallback,
     _deterministic_xss_fallback,
     _extract_obfuscated_value,
     _technique_feedback,
@@ -144,9 +145,19 @@ class ObfuscatorAgent:
         self,
         current_text: str,
         existing_items: list[ObfuscatedPayload],
+        dbms: str = "unknown",
     ) -> Optional[str]:
-        """Restituisce l'ID della variante gia' esportata troppo simile, o None."""
+        """Restituisce l'ID della variante gia' esportata troppo simile, o None.
+
+        Il confronto e' limitato allo STESSO profilo DBMS: lo stesso payload
+        canonico (es. ' AND '1'='1) testato su MySQL e su SQLite non e' un
+        duplicato mascherato, perche' il report li presenta come profili
+        distinti. Deduplicare tra DBMS diversi svuotava i profili successivi
+        (es. SQLite restava senza varianti perche' identiche a quelle MySQL).
+        """
         for existing in existing_items:
+            if existing.dbms != dbms:
+                continue
             if self._variant_similarity(current_text, existing.obfuscated) >= self.config.variant_similarity_threshold:
                 return existing.original_id
         return None
@@ -172,9 +183,44 @@ class ObfuscatorAgent:
         self._last_raw_output = ""
 
         if vuln_type.strip().lower() in {"sqli", "sql-injection", "sql_injection"}:
-            raise RuntimeError(
-                "Offuscamento SQLi non applicato in questa build: le trasformazioni "
-                "testuali (ad esempio case-mixing) possono essere usate per eludere filtri."
+            # SQLi: motore deterministico (non LLM). Le tecniche sono
+            # trasformazioni lessicali ben definite (case-mixing delle keyword,
+            # commenti inline /**/, whitespace alternativo, percent-encoding) e
+            # il prompt dell'LLM e' tarato sull'XSS: affidarle a un LLM
+            # produrrebbe SQL non valido. _deterministic_sqli_fallback applica
+            # la tecnica, la valida col SQLiValidator (sulla forma decodificata)
+            # e conferma il rilevamento; se non e' applicabile al payload
+            # corrente ritorna None e la tecnica viene segnalata come fallita.
+            sqli_variant = _deterministic_sqli_fallback(
+                payload.raw, technique, payload.dbms, payload.context_hint
+            )
+            if sqli_variant is None:
+                raise RuntimeError(
+                    f"Tecnica {technique!r} non applicabile al payload SQLi {payload.id} "
+                    "(variante non valida per il SQLiValidator o tecnica non rilevata)."
+                )
+            detected = _detect_techniques(payload.raw, sqli_variant, vuln_type)
+            logger.info(
+                "Trasformazione SQLi deterministica applicata: payload=%s tecnica=%s",
+                payload.id, technique,
+            )
+            return ObfuscationResult(
+                vuln_type=vuln_type,
+                items=[ObfuscatedPayload(
+                    original_id=payload.id,
+                    obfuscated=sqli_variant,
+                    original_raw=payload.raw,
+                    technique=technique,
+                    technique_plausibile=True,
+                    techniques_requested=[technique],
+                    techniques_detected=detected,
+                    techniques_failed=[],
+                    transformation_source="trasformazione deterministica sqli",
+                    dbms=payload.dbms,
+                )],
+                model=self.config.model,
+                temperature=self.config.temperature,
+                raw_model_output="",
             )
 
         messages = [dict(message) for message in self.prompt_builder(generation_result.payloads, technique)]
@@ -552,7 +598,7 @@ class ObfuscatorAgent:
             # POLITICA: se la variante e' troppo simile a una gia' esportata,
             # scarta per evitare duplicati mascherati.
             if self.config.skip_near_duplicate_variants:
-                near_dup_of = self._find_near_duplicate_variant(current_text, all_items)
+                near_dup_of = self._find_near_duplicate_variant(current_text, all_items, payload.dbms)
                 if near_dup_of:
                     skipped_payloads.append(payload.id)
                     failure_reasons[payload.id] = (

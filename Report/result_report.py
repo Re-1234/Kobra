@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from Generatore.sql_validator import DBMS_PROFILES, SQLiValidator, normalize_dbms
+from Offuscatore.Xss_obfuscation_lib import _decode_common_encodings
 from Report.payload_quality import assess_xss_payload
 
 
@@ -57,14 +58,26 @@ def _write_sqli_assessment(
     dbms: str,
     context_hint: str,
     label: str,
+    allow_comments: bool = False,
 ) -> None:
+    # L'offuscamento SQLi puo' usare percent-encoding (es. %20): il DBMS riceve
+    # l'input DOPO che il web server lo ha decodificato, quindi il controllo
+    # statico va fatto sulla forma decodificata. Per un payload non codificato
+    # la decodifica e' un no-op.
+    # allow_comments: True solo per il payload TRASFORMATO, dove il commento
+    # inline /**/ e' una tecnica di offuscamento legittima. Per l'ORIGINALE
+    # resta False (un payload di base non deve contenere commenti).
+    decoded = _decode_common_encodings(value)
     assessment = validator.validate_payload(
         payload_id=payload_id,
-        value=value,
+        value=decoded,
         dbms=dbms,
         context_hint=context_hint,
+        allow_obfuscation_comments=allow_comments,
     )
     lines.append(f"Controllo statico {label}: {assessment.status}")
+    if decoded != value:
+        lines.append("  NOTA: controllo eseguito sulla forma decodificata (il server decodifica l'input prima del DB).")
     for issue in assessment.issues:
         lines.append(f"  ERRORE: {issue}")
     for note in assessment.notes:
@@ -137,7 +150,9 @@ def write_result_report(
             "dimostrano la vulnerabilità. La compatibilità effettiva dipende dalla query",
             "che incorpora l'input, dal driver, dal DBMS e dal contesto applicativo reale.",
             "I candidati generati sono frammenti da verificare esclusivamente in un laboratorio.",
-            "L'offuscamento SQLi è disattivato: non vengono prodotte varianti testuali di elusione filtri.",
+            "Le varianti offuscate usano trasformazioni lessicali (case-mixing, commenti inline,",
+            "whitespace alternativo, percent-encoding); il controllo sul payload trasformato e'",
+            "eseguito sulla forma decodificata, perche' il server decodifica l'input prima del DB.",
             "",
         ])
         if context_analysis:
@@ -261,7 +276,8 @@ def write_result_report(
                 if failure_reasons.get(payload_id):
                     lines.append(f"Dettagli passaggi non riusciti: {failure_reasons[payload_id]}")
                 _write_sqli_assessment(
-                    lines, validator, payload_id, transformed, profile, context_hint, "trasformato"
+                    lines, validator, payload_id, transformed, profile, context_hint, "trasformato",
+                    allow_comments=True,
                 )
                 lines.append("")
 

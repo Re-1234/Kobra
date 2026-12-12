@@ -253,7 +253,17 @@ class SQLiValidator:
         value: str,
         dbms: str = "unknown",
         context_hint: str = "",
+        allow_obfuscation_comments: bool = False,
     ) -> SQLiAssessment:
+        """Valida un frammento SQLi.
+
+        allow_obfuscation_comments: in GENERAZIONE resta False e i commenti SQL
+        (--, /* */, #) vengono rifiutati, perché un payload di base non deve
+        contenerli. In OFFUSCAMENTO l'Agente Offuscatore lo imposta a True,
+        perché il commento inline /**/ è una tecnica di elusione legittima che
+        si vuole proprio testare: il masker lo neutralizza comunque a spazio
+        prima dei controlli strutturali, quindi la struttura resta verificata.
+        """
         profile = normalize_dbms(dbms)
         if profile == "all":
             raise ValueError("validate_payload richiede un singolo DBMS, non 'all'.")
@@ -307,7 +317,12 @@ class SQLiValidator:
                 "Gli OR non sono ammessi in questa suite di test login: usare condizioni AND "
                 "di confronto per evitare prove che possano trasformarsi in bypass dell'autenticazione."
             )
-        if re.search(r"--|/\*|\*/|#", value):
+        # I commenti SQL sono vietati nei payload DI BASE (generazione), ma sono
+        # una tecnica di offuscamento legittima: quando si valida una variante
+        # offuscata (allow_obfuscation_comments=True) non vanno rifiutati. Il
+        # masker li ha comunque già neutralizzati a spazio per i controlli di
+        # struttura qui sopra, quindi la condizione SQL resta verificata.
+        if not allow_obfuscation_comments and re.search(r"--|/\*|\*/|#", value):
             issues.append("I commenti SQL non sono ammessi nei test login di questa suite.")
 
         if profile in _DIALECT_HIGH_RISK:
@@ -320,7 +335,7 @@ class SQLiValidator:
         if ";" in code_only:
             issues.append("Il frammento contiene un separatore di istruzioni ';': le query multiple non sono ammesse.")
 
-        if profile != "mysql" and re.search(r"(?m)(?:^|\s)#", code_only):
+        if not allow_obfuscation_comments and profile != "mysql" and re.search(r"(?m)(?:^|\s)#", code_only):
             issues.append(f"Il commento con '#' non è compatibile con il profilo {profile}.")
 
         if profile == "sqlserver" and re.search(r"\bLIMIT\b", code_only, re.IGNORECASE):

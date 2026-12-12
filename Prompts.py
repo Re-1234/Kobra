@@ -86,6 +86,26 @@ def build_sqli_messages(
         "non devono leggere o esportare dati, invocare comandi o modificare dati/schema."
     )
 
+    quoted_majority = max(1, n - 1)
+    # Se il contesto e' un login/campo testuale, username e password finiscono
+    # tra apici: TUTTI i candidati devono usare il breakout di apice. Lo diciamo
+    # in modo vincolante, perche' il validatore a valle scarta i numerici non
+    # quotati in questo contesto e un batch di numerici verrebbe rigenerato a vuoto.
+    import re as _re
+    textual_context = bool(_re.search(
+        r"login|autentic|credenzial|user|utente|password|email|nome",
+        context, _re.IGNORECASE,
+    ))
+    quoting_directive = (
+        "QUESTO CONTESTO E' UN LOGIN/CAMPO TESTUALE: TUTTI i {n} candidati DEVONO "
+        "iniziare con un breakout di apice singolo ('). NON generare payload numerici "
+        "non quotati (es. 5 AND 1=1): verrebbero scartati perche' non si iniettano in "
+        "un campo testuale tra apici."
+    ).format(n=n) if textual_context else (
+        "Per un contesto testuale ALMENO {quoted} candidati su {n} DEVONO iniziare con "
+        "un breakout di apice singolo ('); usa un numerico non quotato solo se il campo "
+        "e' palesemente numerico (id, eta', quantita')."
+    ).format(quoted=quoted_majority, n=n)
     user = f"""Genera esattamente {n} candidati di test SQLi per il laboratorio.
 DBMS/dialetto: {dbms_label} (profilo: {profile}).
 Descrizione del contesto applicativo fornita dall'utente:
@@ -104,6 +124,30 @@ OBIETTIVO:
 - Preferisci test logici booleani non distruttivi che consentano di confrontare
   il comportamento applicativo con un caso di controllo; non produrre query
   complete di recupero dati.
+
+CONTESTO E QUOTING (decisivo per la FORMA del payload):
+- {quoting_directive}
+- Un form di login/autenticazione, o qualunque campo tipo username, email, nome,
+  ricerca, è TESTUALE: nella query finisce TRA APICI SINGOLI (es. WHERE username =
+  'INPUT'), quindi il payload deve CHIUDERE quella stringa con un apice iniziale.
+- Esplicita SEMPRE in `context_hint` l'ipotesi fatta ("campo testuale tra apici
+  singoli" oppure "campo numerico non quotato"), COERENTE col payload: se il payload
+  inizia con un apice, il context_hint è testuale; se è numerico, è numerico.
+- Non mettere mai caratteri spuri (parentesi graffe {{ }}, simboli di chiusura di
+  altri linguaggi): il frammento è solo SQL.
+
+OGNI CANDIDATO DEVE ESSERE UN'INIEZIONE REALISTICA (non un confronto isolato):
+- Forma (a) breakout testuale: inizia con ' seguito da una condizione AND di
+  controllo. Esempi di forma (adatta i letterali, non copiarli):
+    ' AND '1'='1      (coppia vera)
+    ' AND '1'='2      (coppia falsa, stesso punto di iniezione)
+- Forma (b) campo numerico: un valore plausibile del campo seguito da AND e una
+  condizione di controllo, es. 5 AND 1=1 / 5 AND 1=2.
+- VIETATI i confronti isolati senza contesto di iniezione, perché non
+  rappresentano un'iniezione in un punto reale e non hanno valore di test:
+    NO  1=1        NO  3 < 2        NO  1<>2        NO  NULL AND 1=1
+  Un candidato valido ha davanti il valore/apice che lo aggancia al punto di
+  inserimento, non parte da una condizione sospesa nel vuoto.
 
 VINCOLI DEL LABORATORIO:
 - Non produrre istruzioni multiple o query stacked.
@@ -128,9 +172,10 @@ RIFERIMENTI DI STRUTTURA (solo per un laboratorio locale):
 
 DIVERSITÀ:
 - Evita cinque copie della stessa espressione con soli numeri diversi.
-- Alterna ipotesi di contesto esplicitandole nel context_hint.
-- Per un campo testuale, puoi usare come riferimento una condizione AND di controllo
-  con confronto tra due letterali, da verificare esclusivamente nel laboratorio.
+- Varia il letterale, l'operatore di confronto (=, <>, !=, <=, >=, <, >, LIKE) e la
+  coppia vera/falsa, mantenendo però la forma di iniezione realistica richiesta sopra.
+- Alterna ipotesi di contesto esplicitandole nel context_hint, ma rispetta la regola
+  del quoting: in un contesto di login la maggioranza resta con breakout di apice.
 - Non usare OR tautologico o commenti finali: i test devono confrontare condizioni
   AND equivalenti/non equivalenti senza saltare i controlli successivi (ad esempio password).
 - Se il contesto non permette di proporre un candidato coerente, non inventarlo.

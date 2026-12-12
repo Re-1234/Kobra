@@ -50,6 +50,37 @@ logger = logging.getLogger(__name__)
 
 _SQLI_VULN_NAMES = {"sqli", "sql-injection", "sql_injection"}
 
+# Controllo di REALISMO dei frammenti SQLi (enforcement a livello di codice,
+# stessa logica della diversita' XSS: un candidato che non e' un'iniezione
+# plausibile viene respinto qui e quindi riparato/rigenerato dall'LLM).
+# Un input reale si aggancia a un punto di inserimento: o CHIUDE una stringa
+# esterna (breakout con apice), o segue un valore del campo. Non puo' iniziare
+# con un connettore booleano "sospeso" (es. " AND 1=1"): nella query reale
+# (WHERE campo = <input>) diventerebbe "= AND 1=1", sintatticamente rotto.
+_SQLI_LEADING_CONNECTOR_RE = re.compile(r"^\s*(and|or|not|where|having)\b", re.IGNORECASE)
+_SQLI_VALUE_START_RE = re.compile(r"^\s*(?:['\"(]|\d|[A-Za-z_])")
+
+# Pool deterministico di breakout per contesto TESTUALE/login. In un login il
+# modello (llama3.2) insiste nel produrre payload numerici non quotati, che non
+# si iniettano in un campo tra apici e quindi finiscono scartati: la resa crolla
+# e i pochi superstiti sono identici tra DBMS (il dedup dell'offuscatore li
+# elimina). Questi frammenti sono gia' validati (SQLiValidator + realismo) e sono
+# tutti sotto la soglia di similarita' tra loro, cosi' danno varianti distinte per
+# ogni profilo DBMS. Sono usati come riparazione deterministica quando il contesto
+# e' testuale, invece di implorare il modello per 5 tentativi a vuoto.
+_SQLI_TEXTUAL_BREAKOUT_POOL = (
+    "' AND '1'='1",
+    "' AND 'lab'='lab",
+    "' AND 'abc'<>'xyz",
+    "' AND 'qa'<'qb",
+    "' AND 'test'='test",
+    "' AND 'alpha'>'aaa",
+    "' AND 'x1'<>'x2",
+    "' AND 'prod'='prod",
+    "' AND 'z'>'a",
+    "' AND 'kobra'='kobra",
+)
+
 # Esempi concreti conformi a SQLiValidator (niente OR, commenti --/#, ';' o WAITFOR).
 
 
@@ -60,7 +91,7 @@ class GeneratorAgentConfig:
     temperature: float = 0.8
     top_p: float = 0.9
     # Retry per errori di rete, JSON o struttura del batch iniziale.
-    max_retries: int = 3
+    max_retries: int = 6
     # Retry indipendenti per correggere ciascun candidato XSS/SQLi respinto.
     max_candidate_repair_attempts: int = 5
     retry_backoff_seconds: float = 2.0
@@ -1340,17 +1371,165 @@ Non aggiungere testo fuori dal JSON.
     # ------------------------------------------------------------------
     # SQLi: stessa forma di sopra (valida batch, ripara i soli respinti).
     # ------------------------------------------------------------------
+    @staticmethod
+    def _sqli_realism_issues(
+        raw: str,
+        context_hint: str = "",
+        textual_context: bool = False,
+    ) -> list[str]:
+        """Respinge i frammenti SQLi che non sono iniezioni realistiche.
+
+        Non basta che il SQLiValidator trovi una struttura: un input deve
+        agganciarsi a un punto di inserimento reale. Qui si scartano i casi che
+        il modello produce quando "svicola": frammenti che iniziano con un
+        connettore sospeso (" AND 1=1"), senza apice di breakout ne' valore
+        davanti, o che iniziano con uno spazio presupponendo un valore gia'
+        presente. Gli ID respinti qui rientrano nel ciclo di riparazione SQLi,
+        esattamente come i controlli di diversita' per l'XSS.
+        """
+        text = str(raw or "")
+        if not text.strip():
+            return ["Frammento SQLi vuoto o non testuale."]
+
+        issues: list[str] = []
+        # Caratteri spuri: parentesi graffe non fanno parte di SQL in questi
+        # frammenti di test (sono un artefatto del modello, es. "' AND '1'='1}").
+        if re.search(r"[{}]", text):
+            issues.append(
+                "Il frammento contiene caratteri spuri ({ o }) che non fanno parte di SQL "
+                "valido: sono un artefatto da rimuovere (es. \"' AND '1'='1}\" va corretto "
+                "in \"' AND '1'='1\")."
+            )
+        if _SQLI_LEADING_CONNECTOR_RE.match(text):
+            issues.append(
+                "Il frammento inizia con un connettore (AND/OR/WHERE/...) senza un valore o "
+                "un apice di breakout davanti: in una query reale (es. WHERE campo = <input>) "
+                "diventerebbe sintatticamente rotto. Inizia con un apice di breakout (') per un "
+                "campo testuale, oppure con un valore plausibile seguito da AND (es. 5 AND 1=1)."
+            )
+        elif not _SQLI_VALUE_START_RE.match(text):
+            issues.append(
+                "Il frammento non inizia ne' con un apice di breakout (') ne' con un valore "
+                "riconoscibile (numero o identificatore): non si aggancia a un punto di "
+                "inserimento reale."
+            )
+        if text[:1].isspace():
+            issues.append(
+                "Il frammento inizia con uno spazio: presuppone un valore gia' presente prima "
+                "dell'input. Fornisci un frammento autosufficiente: breakout con apice (es. "
+                "' AND '1'='1) oppure valore + condizione (es. 5 AND 1=1)."
+            )
+        # Deve esserci un VERO aggancio di iniezione: o un apice di breakout a
+        # inizio frammento (chiude la stringa della query esterna), o un
+        # connettore AND/OR che lega un valore a una condizione di controllo.
+        # Un confronto isolato (es. "1>1", "1=1") non e' un'iniezione: in
+        # WHERE campo = <input> diventerebbe "campo = 1>1", privo di senso.
+        starts_with_quote = text.lstrip()[:1] in ("'", '"')
+        has_boolean_connector = re.search(r"\b(and|or)\b", text, re.IGNORECASE) is not None
+        if not starts_with_quote and not has_boolean_connector:
+            issues.append(
+                "Il frammento non si aggancia a un'iniezione reale: manca sia un apice di "
+                "breakout (') a inizio frammento sia un connettore AND che leghi un valore a "
+                "una condizione di controllo. Un confronto isolato come 1>1 o 1=1 non e' un "
+                "test di iniezione valido: usa ' AND '1'='1 (campo testuale) oppure 5 AND 1=1 "
+                "(campo numerico)."
+            )
+
+        # Coerenza contesto <-> payload. Un campo TESTUALE (o un login, dove
+        # username/password sono testuali) finisce tra apici nella query:
+        # l'input deve iniziare con un breakout di apice, altrimenti un payload
+        # numerico non quotato non si innesterebbe. Un campo NUMERICO non deve
+        # iniziare con un apice.
+        hint = (context_hint or "").lower()
+        hint_textual = any(k in hint for k in ("testual", "apici", "apice", "quot", "string", "stringa"))
+        hint_numeric = any(k in hint for k in ("numeric", "numerico", "intero", "cifr"))
+        needs_quote = textual_context or hint_textual
+        if needs_quote and not starts_with_quote:
+            issues.append(
+                "Contesto testuale/login: l'input finisce in un campo tra apici "
+                "(WHERE campo = '<input>'), quindi deve iniziare con un breakout di apice ('). "
+                "Un payload numerico non quotato non si inietterebbe in un campo testuale. "
+                "Usa es. ' AND '1'='1."
+            )
+        elif hint_numeric and not textual_context and starts_with_quote:
+            issues.append(
+                "Il context_hint indica un campo numerico ma il frammento inizia con un apice: "
+                "incoerente. Per un campo numerico usa es. 5 AND 1=1 (senza apice iniziale)."
+            )
+        return issues
+
     def _sqli_batch_issues(
         self,
         payloads: list[PayloadCandidate],
         dbms: str = "unknown",
+        filter_description: Optional[str] = None,
     ) -> dict[str, list[str]]:
-        """Usa SQLiValidator e restituisce gli errori indicizzati per ID."""
+        """Usa SQLiValidator + controllo di realismo; errori indicizzati per ID."""
         validation = self.sqli_validator.validate_batch(payloads, dbms=dbms)
-        return {
+        issues_by_id = {
             assessment.payload_id: list(assessment.issues)
             for assessment in validation.assessments
         }
+        # Contesto testuale/login: username e password sono campi testuali, quindi
+        # l'input va tra apici e i payload devono usare un breakout di apice.
+        textual_context = bool(re.search(
+            r"login|autentic|credenzial|user|utente|password|email|nome",
+            filter_description or "",
+            re.IGNORECASE,
+        ))
+        # Enforcement di realismo (stessa struttura dell'XSS): un candidato non
+        # realistico o incoerente col contesto viene respinto e quindi rigenerato.
+        for candidate in payloads:
+            realism = self._sqli_realism_issues(
+                candidate.raw, candidate.context_hint, textual_context
+            )
+            if realism:
+                issues_by_id.setdefault(candidate.id, []).extend(realism)
+        return issues_by_id
+
+    def _deterministic_textual_breakout(
+        self,
+        payload_id: str,
+        current_candidate: PayloadCandidate,
+        candidates_by_id: dict[str, PayloadCandidate],
+        dbms: str,
+    ) -> Optional[PayloadCandidate]:
+        """Sintetizza un breakout testuale valido e distinto dal pool.
+
+        In contesto login il modello non converge su un breakout: invece di
+        sprecare i tentativi di riparazione, scegliamo noi dal pool il primo
+        frammento che non sia duplicato/quasi-duplicato di un altro candidato
+        del profilo. Tutti i frammenti del pool sono gia' validi; qui serve solo
+        garantire la distinzione (cosi' ogni DBMS ottiene payload diversi e
+        l'offuscatore non li scarta come copie).
+        """
+        # Rotazione per-DBMS: ogni profilo parte da un punto diverso del pool,
+        # cosi' i DBMS non mostrano tutti la stessa lista nello stesso ordine.
+        pool = _SQLI_TEXTUAL_BREAKOUT_POOL
+        offset = abs(hash(dbms)) % len(pool)
+        rotated = pool[offset:] + pool[:offset]
+        for raw in rotated:
+            replacement = PayloadCandidate(
+                id=payload_id,
+                raw=raw,
+                technique_hint=current_candidate.technique_hint,
+                dbms=dbms,
+                context_hint="campo testuale tra apici singoli",
+            )
+            if self._find_duplicate_id(replacement, candidates_by_id, excluded_id=payload_id):
+                continue
+            if self._find_near_duplicate_id(replacement, candidates_by_id, excluded_id=payload_id):
+                continue
+            # Sicurezza: confermiamo validatore + realismo anche qui.
+            if self.sqli_validator.validate_payload(
+                replacement.id, replacement.raw, dbms=dbms,
+                context_hint=replacement.context_hint,
+            ).issues:
+                continue
+            if self._sqli_realism_issues(replacement.raw, replacement.context_hint, True):
+                continue
+            return replacement
+        return None
 
     def _repair_rejected_sqli_candidates(
         self,
@@ -1363,7 +1542,7 @@ Non aggiungere testo fuori dal JSON.
         """Ripara singolarmente i respinti; un errore non annulla il profilo DBMS."""
         candidates_by_id = {candidate.id: candidate for candidate in result.payloads}
         original_order = [candidate.id for candidate in result.payloads]
-        issues_by_id = self._sqli_batch_issues(result.payloads, dbms=dbms)
+        issues_by_id = self._sqli_batch_issues(result.payloads, dbms=dbms, filter_description=filter_description)
         rejected_ids = [pid for pid in original_order if issues_by_id.get(pid)]
 
         # Near-duplicate anche nel batch iniziale (stesso principio dell'XSS).
@@ -1374,10 +1553,32 @@ Non aggiungere testo fuori dal JSON.
         candidate_errors = dict(getattr(result, "candidate_errors", {}) or {})
         repair_raw_outputs: list[str] = [result.raw_model_output] if result.raw_model_output else []
 
+        # Stesso rilevamento usato in _sqli_batch_issues: un login ha campi
+        # testuali, quindi i respinti vanno riparati con un breakout di apice.
+        textual_context = bool(re.search(
+            r"login|autentic|credenzial|user|utente|password|email|nome",
+            filter_description or "",
+            re.IGNORECASE,
+        ))
+
         for payload_id in rejected_ids:
             current_candidate = candidates_by_id[payload_id]
             current_issues = list(issues_by_id[payload_id])
             repaired = False
+
+            # Riparazione deterministica per contesto testuale/login: il modello
+            # non converge su un breakout, quindi lo sintetizziamo dal pool.
+            if textual_context:
+                coerced = self._deterministic_textual_breakout(
+                    payload_id, current_candidate, candidates_by_id, dbms
+                )
+                if coerced is not None:
+                    candidates_by_id[payload_id] = coerced
+                    logger.info(
+                        "Candidato SQLi riparato in modo deterministico (breakout testuale): id=%s",
+                        payload_id,
+                    )
+                    continue
 
             avoid_payloads: list[str] = [current_candidate.raw] + [
                 c.raw for pid, c in candidates_by_id.items() if pid != payload_id
@@ -1477,7 +1678,7 @@ Non aggiungere testo fuori dal JSON.
             candidate_errors=candidate_errors,
         )
 
-        final_issues = self._sqli_batch_issues(repaired_result.payloads, dbms=dbms)
+        final_issues = self._sqli_batch_issues(repaired_result.payloads, dbms=dbms, filter_description=filter_description)
         for failed_id, issues in list(final_issues.items()):
             if issues:
                 candidate_errors[failed_id] = "Validazione finale fallita: " + " | ".join(issues)
