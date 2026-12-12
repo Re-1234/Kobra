@@ -22,6 +22,16 @@ TECHNIQUES: tuple[str, ...] = (
     # non le propone mai per vuln_type=xss, quindi l'XSS resta invariato).
     "inline-comment",
     "whitespace",
+    # Tecniche specifiche command injection (shell). Nomi propri per non
+    # confondersi con encoding XSS/SQLi: cmd-encoding incapsula il comando in
+    # base64 decodificato a runtime, le altre sono trasformazioni lessicali che
+    # la shell annulla prima di eseguire (${IFS} al posto dello spazio, apici
+    # vuoti c''at, backslash ca\\t). Il case-mixing NON e' applicabile: i
+    # comandi Linux sono case-sensitive.
+    "cmd-encoding",
+    "ifs-substitution",
+    "quote-insertion",
+    "backslash-insertion",
 )
 TECHNIQUE_APPLICATION_ORDER: tuple[str, ...] = (
     "case-mixing",
@@ -39,6 +49,14 @@ TECHNIQUE_APPLICATION_ORDER: tuple[str, ...] = (
     "inline-comment",
     "whitespace",
     "encoding",
+    # Command injection: cmd-encoding PER PRIMA, cosi' le trasformazioni
+    # lessicali successive agiscono sullo scaffold (echo/base64/sh) senza dover
+    # ritrovare il comando originale, e _cmd_decode le inverte comunque in
+    # qualunque ordine. Le tre lessicali seguono.
+    "cmd-encoding",
+    "ifs-substitution",
+    "quote-insertion",
+    "backslash-insertion",
 )
 
 _ALIASES = {
@@ -58,6 +76,20 @@ _ALIASES = {
     "white-space": "whitespace",
     "white_space": "whitespace",
     "spacing": "whitespace",
+    # Command injection
+    "cmd-encoding": "cmd-encoding",
+    "cmd_encoding": "cmd-encoding",
+    "command-encoding": "cmd-encoding",
+    "base64": "cmd-encoding",
+    "ifs": "ifs-substitution",
+    "ifs-substitution": "ifs-substitution",
+    "ifs_substitution": "ifs-substitution",
+    "quote-insertion": "quote-insertion",
+    "quote_insertion": "quote-insertion",
+    "quoting": "quote-insertion",
+    "backslash-insertion": "backslash-insertion",
+    "backslash_insertion": "backslash-insertion",
+    "backslash": "backslash-insertion",
 }
 
 _XSS_EVENT_HANDLER_RE = re.compile(
@@ -162,8 +194,22 @@ def applicable_techniques(payload: Any, vuln_type: str = "xss") -> list[str]:
             result.append("encoding")
 
     elif kind in {"cmd_injection", "command-injection", "command_injection"}:
-        if _CMD_SEPARATOR_RE.search(raw):
-            result.append("encoding")
+        # Tecniche shell deterministiche. Si propongono in base alla struttura
+        # del frammento; _cmd_decode (nella lib di offuscamento) le inverte tutte,
+        # quindi la validazione avviene sulla forma de-offuscata.
+        has_letters = bool(re.search(r"[A-Za-z]{2,}", raw))
+        has_space = " " in raw
+        # cmd-encoding: serve un prefisso separatore (;, |, ||, &&) seguito da un
+        # comando semplice da incapsulare in base64.
+        if re.search(r"^\s*(?:;|\|\||&&|\|)\s+\S", raw) and "base64 -d" not in raw:
+            result.append("cmd-encoding")
+        # ${IFS} sostituisce uno spazio letterale.
+        if has_space:
+            result.append("ifs-substitution")
+        # apici vuoti / backslash si agganciano a una parola di almeno due lettere.
+        if has_letters:
+            result.append("quote-insertion")
+            result.append("backslash-insertion")
 
     selected = set(result)
     return [name for name in TECHNIQUES if name in selected]

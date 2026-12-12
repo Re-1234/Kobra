@@ -9,6 +9,8 @@ correttivo. Nessuna di queste funzioni dipende dalla classe o dalla sua config.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import html
 import json
 import random
@@ -390,6 +392,12 @@ def _detect_techniques(original: str, transformed: str, vuln_type: str = "xss") 
         )
         if old_has_script and "script" not in new_names and new_has_non_script_event_tag:
             detected.add("attribute-usage")
+    elif vuln_type.lower() in {"cmd_injection", "command-injection", "command_injection"}:
+        # Command injection: tecniche shell lessicali + incapsulamento base64.
+        # Il rilevamento e' delegato a _cmd_techniques_detected (confronto dei
+        # marker introdotti), coerente con _cmd_decode usato dalla validazione.
+        detected.discard("encoding")  # per cmd conta solo "cmd-encoding"
+        detected |= _cmd_techniques_detected(original, transformed)
     else:
         # SQLi (e altre vulnerabilità non-HTML): case-mixing sulle keyword SQL,
         # commenti inline /**/ e whitespace alternativo. encoding e' gia' gestito
@@ -592,6 +600,28 @@ def _validate_payload_shape(
                 "La variante SQLi non supera i controlli statici: "
                 + " | ".join(assessment.issues)
             )
+
+    elif vuln_type.lower() in {"cmd_injection", "command-injection", "command_injection"}:
+        # La variante e' valida se, de-offuscata, riproduce lo stesso comando
+        # dell'originale (semantica shell preservata) e resta un'iniezione con
+        # un'ancora di concatenazione.
+        decoded_variant = _cmd_decode(payload)
+        decoded_original = _cmd_decode(original)
+        if _cmd_norm(decoded_variant) != _cmd_norm(decoded_original):
+            raise ValueError(
+                "La trasformazione cambia il comando eseguito: de-offuscata "
+                f"{decoded_variant!r} non coincide con l'originale {decoded_original!r}. "
+                "Le tecniche shell (${IFS}, apici vuoti, backslash, base64) devono "
+                "essere annullate dalla shell senza alterare il comando."
+            )
+        if not _CMD_ANCHOR_RE.search(decoded_variant):
+            raise ValueError(
+                "La variante de-offuscata non contiene piu' un'ancora di "
+                "concatenazione shell (; | && || ` $()): non si innesterebbe."
+            )
+        for quote in ("'", '"'):
+            if len(re.findall(re.escape(quote), payload)) % 2:
+                raise ValueError(f"Apici {quote} non bilanciati nella variante cmd injection.")
 
 
 _EVENT_HANDLER_VALUE_RE = re.compile(
@@ -1005,6 +1035,192 @@ def _deterministic_sqli_fallback(
         except ValueError:
             continue
         if technique in _detect_techniques(original, candidate, "sqli"):
+            return candidate
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Command injection: rilevamento e trasformazioni deterministiche.
+#
+# Come per SQLi, affidare l'offuscamento a un LLM romperebbe la sintassi shell.
+# Qui le tecniche sono trasformazioni lessicali ben definite che la shell annulla
+# PRIMA di eseguire il comando:
+#   - ifs-substitution : uno spazio -> ${IFS}
+#   - quote-insertion  : apici vuoti dentro una parola (c''at), concatenati dalla shell
+#   - backslash-insertion : backslash prima di un carattere ordinario (ca\t)
+#   - cmd-encoding     : il comando incapsulato in base64 e decodificato a runtime
+#                        (echo <b64>|base64 -d|sh)
+# _cmd_decode() inverte TUTTE queste trasformazioni (in qualunque ordine e
+# combinazione), cosi' la validazione e il rilevamento avvengono sulla forma
+# de-offuscata: e' l'equivalente del "decodificato" usato per SQLi.
+# Il case-mixing NON e' incluso: i comandi Linux sono case-sensitive.
+# ---------------------------------------------------------------------------
+
+_CMD_IFS_RE = re.compile(r"\$\{IFS\}|\$IFS")
+_CMD_EMPTY_QUOTES_RE = re.compile(r"''|\"\"")
+_CMD_BACKSLASH_RE = re.compile(r"\\(\w)")
+_CMD_ENCODING_RE = re.compile(
+    r"echo\s+([A-Za-z0-9+/=]+)\s*\|\s*base64\s+-d\s*\|\s*sh"
+)
+_CMD_SEP_PREFIX_RE = re.compile(r"^(\s*(?:;|\|\||&&|\|)\s+)(.+)$", re.DOTALL)
+_CMD_ANCHOR_RE = re.compile(r"(?:&&|\|\||;|\||`|\$\()")
+
+
+def _cmd_norm(value: str) -> str:
+    """Normalizza gli spazi per confrontare due forme shell equivalenti."""
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _cmd_strip_lexical(value: str) -> str:
+    """Annulla solo le tecniche lessicali: ${IFS}->spazio, apici vuoti, backslash."""
+    text = _CMD_IFS_RE.sub(" ", str(value or ""))
+    text = _CMD_EMPTY_QUOTES_RE.sub("", text)
+    text = _CMD_BACKSLASH_RE.sub(r"\1", text)
+    return text
+
+
+def _cmd_decode(value: str) -> str:
+    """De-offusca un frammento shell invertendo tutte le tecniche note.
+
+    Applica in sequenza: ${IFS}->spazio, rimozione apici vuoti, rimozione
+    backslash, decodifica base64 del blocco cmd-encoding. Ripete finche' la
+    stringa e' stabile, cosi' una combinazione di tecniche (es. apici dentro il
+    blob base64) viene annullata completamente.
+    """
+    text = str(value or "")
+    for _ in range(4):
+        before = text
+        text = _cmd_strip_lexical(text)
+
+        def _dec(match: "re.Match[str]") -> str:
+            token = match.group(1)
+            try:
+                return base64.b64decode(token, validate=True).decode("utf-8", "replace")
+            except (binascii.Error, ValueError):
+                return match.group(0)
+
+        text = _CMD_ENCODING_RE.sub(_dec, text)
+        if text == before:
+            break
+    return text
+
+
+def _cmd_brace_spans(value: str) -> list[tuple[int, int]]:
+    """Posizioni delle espansioni ${...}: le tecniche lessicali non devono entrarci."""
+    return [(m.start(), m.end()) for m in re.finditer(r"\$\{[^}]*\}", value)]
+
+
+def _cmd_first_word_outside_braces(value: str) -> Optional["re.Match[str]"]:
+    """Prima sequenza di >=2 lettere che non cade dentro una ${...}."""
+    spans = _cmd_brace_spans(value)
+    for match in re.finditer(r"[A-Za-z]{2,}", value):
+        if not any(start <= match.start() < end for start, end in spans):
+            return match
+    return None
+
+
+# --- builder delle singole tecniche (order-independent) --------------------
+
+def _cmd_ifs_candidates(value: str) -> list[str]:
+    """Sostituisce il primo spazio letterale con ${IFS}."""
+    idx = value.find(" ")
+    if idx < 0:
+        return []
+    return [value[:idx] + "${IFS}" + value[idx + 1:]]
+
+
+def _cmd_quote_candidates(value: str) -> list[str]:
+    """Inserisce una coppia di apici vuoti dentro la prima parola di >=2 lettere.
+
+    La shell concatena le stringhe adiacenti (c''at -> cat), quindi il comando
+    resta identico; funziona anche dentro il token base64 (echo a''WQ= -> aWQ=).
+    Evita le espansioni ${...}: '' dentro ${IFS} la renderebbe malformata.
+    """
+    match = _cmd_first_word_outside_braces(value)
+    if not match:
+        return []
+    pos = match.start() + 1
+    return [value[:pos] + "''" + value[pos:]]
+
+
+def _cmd_backslash_candidates(value: str) -> list[str]:
+    """Inserisce un backslash prima di una lettera (anche singola) del comando.
+
+    La shell tratta \\x (x ordinario) come x, quindi ca\\t -> cat e \\id -> id;
+    funziona quindi anche dopo che quote-insertion ha gia' spezzato una parola
+    corta (i''d -> i''\\d). Evita le espansioni ${...} e le lettere gia'
+    precedute da un backslash.
+    """
+    spans = _cmd_brace_spans(value)
+    for match in re.finditer(r"[A-Za-z]", value):
+        pos = match.start()
+        if any(start <= pos < end for start, end in spans):
+            continue
+        if pos > 0 and value[pos - 1] == "\\":
+            continue
+        return [value[:pos] + "\\" + value[pos:]]
+    return []
+
+
+def _cmd_encoding_candidates(value: str) -> list[str]:
+    """Incapsula il comando (dopo il separatore) in base64 decodificato a runtime."""
+    if "base64 -d" in value:
+        return []
+    match = _CMD_SEP_PREFIX_RE.match(value)
+    if not match:
+        return []
+    prefix, body = match.group(1), match.group(2).strip()
+    if not body:
+        return []
+    token = base64.b64encode(body.encode("utf-8")).decode("ascii")
+    return [f"{prefix}echo {token}|base64 -d|sh"]
+
+
+_CMD_CANDIDATE_BUILDERS = {
+    "ifs-substitution": _cmd_ifs_candidates,
+    "quote-insertion": _cmd_quote_candidates,
+    "backslash-insertion": _cmd_backslash_candidates,
+    "cmd-encoding": _cmd_encoding_candidates,
+}
+
+
+def _cmd_techniques_detected(original: str, transformed: str) -> set[str]:
+    """Rileva le tecniche shell confrontando original e transformed."""
+    detected: set[str] = set()
+    if len(_CMD_IFS_RE.findall(transformed)) > len(_CMD_IFS_RE.findall(original)):
+        detected.add("ifs-substitution")
+    if len(_CMD_EMPTY_QUOTES_RE.findall(transformed)) > len(_CMD_EMPTY_QUOTES_RE.findall(original)):
+        detected.add("quote-insertion")
+    if len(_CMD_BACKSLASH_RE.findall(transformed)) > len(_CMD_BACKSLASH_RE.findall(original)):
+        detected.add("backslash-insertion")
+    # Encoding: cerca il blocco echo <b64>|base64 -d|sh sulla forma ripulita
+    # dalle lessicali, cosi' una quote/backslash su echo/base64 (es. e\cho) non
+    # nasconde l'incapsulamento. Conta solo se il comando resta preservato.
+    enc_before = bool(_CMD_ENCODING_RE.search(_cmd_strip_lexical(original)))
+    enc_after = bool(_CMD_ENCODING_RE.search(_cmd_strip_lexical(transformed)))
+    if enc_after and not enc_before:
+        if _cmd_norm(_cmd_decode(transformed)) == _cmd_norm(_cmd_decode(original)):
+            detected.add("cmd-encoding")
+    return detected
+
+
+def _deterministic_cmd_fallback(original: str, technique: str) -> Optional[str]:
+    """Trasformazione cmd deterministica e verificata, indipendente dall'ordine.
+
+    Prova i candidati della tecnica; per ciascuno valida la forma (che per cmd
+    de-offusca e confronta col comando originale) e conferma il rilevamento.
+    """
+    builder = _CMD_CANDIDATE_BUILDERS.get(technique)
+    if builder is None:
+        return None
+    for candidate in builder(original):
+        if not candidate or candidate.strip() == original.strip():
+            continue
+        try:
+            _validate_payload_shape(candidate, original, "cmd_injection")
+        except ValueError:
+            continue
+        if technique in _cmd_techniques_detected(original, candidate):
             return candidate
     return None
 

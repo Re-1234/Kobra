@@ -36,7 +36,10 @@ from Offuscatore.techinique_planner import (
 )
 from Generatore.sql_validator import SQLiValidator
 from Offuscatore.Xss_obfuscation_lib import (
+    _cmd_decode,
+    _cmd_norm,
     _detect_techniques,
+    _deterministic_cmd_fallback,
     _deterministic_sqli_fallback,
     _deterministic_xss_fallback,
     _extract_obfuscated_value,
@@ -146,6 +149,7 @@ class ObfuscatorAgent:
         current_text: str,
         existing_items: list[ObfuscatedPayload],
         dbms: str = "unknown",
+        vuln_type: str = "xss",
     ) -> Optional[str]:
         """Restituisce l'ID della variante gia' esportata troppo simile, o None.
 
@@ -154,11 +158,20 @@ class ObfuscatorAgent:
         duplicato mascherato, perche' il report li presenta come profili
         distinti. Deduplicare tra DBMS diversi svuotava i profili successivi
         (es. SQLite restava senza varianti perche' identiche a quelle MySQL).
+
+        Per command injection il confronto avviene sulla forma DE-OFFUSCATA: dopo
+        cmd-encoding comandi diversi (es. ';id' e ';pwd') producono lo stesso
+        scaffold 'echo <b64>|base64 -d|sh' e sembrerebbero duplicati pur essendo
+        test distinti. Confrontare il comando decodificato evita questo falso
+        positivo.
         """
+        is_cmd = vuln_type.strip().lower() in {"cmd_injection", "command-injection", "command_injection"}
+        current_cmp = _cmd_norm(_cmd_decode(current_text)) if is_cmd else current_text
         for existing in existing_items:
             if existing.dbms != dbms:
                 continue
-            if self._variant_similarity(current_text, existing.obfuscated) >= self.config.variant_similarity_threshold:
+            existing_cmp = _cmd_norm(_cmd_decode(existing.obfuscated)) if is_cmd else existing.obfuscated
+            if self._variant_similarity(current_cmp, existing_cmp) >= self.config.variant_similarity_threshold:
                 return existing.original_id
         return None
 
@@ -216,6 +229,41 @@ class ObfuscatorAgent:
                     techniques_detected=detected,
                     techniques_failed=[],
                     transformation_source="trasformazione deterministica sqli",
+                    dbms=payload.dbms,
+                )],
+                model=self.config.model,
+                temperature=self.config.temperature,
+                raw_model_output="",
+            )
+
+        if vuln_type.strip().lower() in {"cmd_injection", "command-injection", "command_injection"}:
+            # Command injection: motore deterministico (non LLM), stessa logica di
+            # SQLi. Le tecniche shell (${IFS}, apici vuoti, backslash, base64) sono
+            # trasformazioni lessicali annullate dalla shell; _deterministic_cmd_fallback
+            # le applica, valida sulla forma de-offuscata e conferma il rilevamento.
+            cmd_variant = _deterministic_cmd_fallback(payload.raw, technique)
+            if cmd_variant is None:
+                raise RuntimeError(
+                    f"Tecnica {technique!r} non applicabile al payload cmd injection {payload.id} "
+                    "(variante non valida o tecnica non rilevata)."
+                )
+            detected = _detect_techniques(payload.raw, cmd_variant, vuln_type)
+            logger.info(
+                "Trasformazione cmd injection deterministica applicata: payload=%s tecnica=%s",
+                payload.id, technique,
+            )
+            return ObfuscationResult(
+                vuln_type=vuln_type,
+                items=[ObfuscatedPayload(
+                    original_id=payload.id,
+                    obfuscated=cmd_variant,
+                    original_raw=payload.raw,
+                    technique=technique,
+                    technique_plausibile=True,
+                    techniques_requested=[technique],
+                    techniques_detected=detected,
+                    techniques_failed=[],
+                    transformation_source="trasformazione deterministica cmd injection",
                     dbms=payload.dbms,
                 )],
                 model=self.config.model,
@@ -598,7 +646,7 @@ class ObfuscatorAgent:
             # POLITICA: se la variante e' troppo simile a una gia' esportata,
             # scarta per evitare duplicati mascherati.
             if self.config.skip_near_duplicate_variants:
-                near_dup_of = self._find_near_duplicate_variant(current_text, all_items, payload.dbms)
+                near_dup_of = self._find_near_duplicate_variant(current_text, all_items, payload.dbms, vuln_type)
                 if near_dup_of:
                     skipped_payloads.append(payload.id)
                     failure_reasons[payload.id] = (

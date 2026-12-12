@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from Generatore.sql_validator import DBMS_PROFILES, SQLiValidator, normalize_dbms
-from Offuscatore.Xss_obfuscation_lib import _decode_common_encodings
+from Offuscatore.Xss_obfuscation_lib import _decode_common_encodings, _cmd_decode, _cmd_norm
 from Report.payload_quality import assess_xss_payload
 
 
@@ -48,6 +48,22 @@ def _write_xss_assessment(lines: list[str], value: str, label: str) -> None:
         lines.append(f"  ERRORE: {issue}")
     for note in assessment.notes:
         lines.append(f"  NOTA: {note}")
+
+
+def _write_cmd_assessment(lines: list[str], value: str, label: str) -> None:
+    """Mostra la forma de-offuscata del frammento cmd injection.
+
+    Il controllo e' euristico: de-offusca le tecniche shell (${IFS}, apici vuoti,
+    backslash, base64) e mostra il comando che la shell eseguirebbe. Conferma che
+    l'offuscamento preserva la semantica, senza eseguire nulla.
+    """
+    value = str(value or "")
+    decoded = _cmd_norm(_cmd_decode(value))
+    lines.append(f"Comando shell de-offuscato ({label}): {decoded or '<vuoto>'}")
+    lines.append(
+        "  NOTA: controllo statico e preliminare: non esegue comandi; de-offusca "
+        "${IFS}, apici vuoti, backslash e base64 per mostrare il comando risultante."
+    )
 
 
 def _write_sqli_assessment(
@@ -140,6 +156,17 @@ def write_result_report(
         lines.extend([
             "NOTA: i controlli XSS sono statici e non dimostrano l'esecuzione nel browser.",
             "La verifica richiede il contesto reale della pagina (sink, escaping, CSP e filtri).",
+            "",
+        ])
+    elif vuln_type.lower() in {"cmd_injection", "command-injection", "command_injection"}:
+        lines.extend([
+            "NOTA: i controlli command injection sono statici e preliminari. Non eseguono",
+            "comandi e non dimostrano la vulnerabilità: dipende da come l'applicazione passa",
+            "l'input alla shell. I frammenti vanno verificati esclusivamente in un laboratorio.",
+            "Le varianti offuscate usano trasformazioni shell (${IFS} al posto dello spazio,",
+            "apici vuoti, backslash, incapsulamento base64); il controllo sulla variante e'",
+            "eseguito sulla forma de-offuscata, perche' la shell annulla queste trasformazioni",
+            "prima di eseguire il comando.",
             "",
         ])
     elif vuln_type.lower() in {"sqli", "sql-injection", "sql_injection"}:
@@ -334,6 +361,8 @@ def write_result_report(
             ])
             if vuln_type.lower() == "xss":
                 _write_xss_assessment(lines, raw, "originale")
+            elif vuln_type.lower() in {"cmd_injection", "command-injection", "command_injection"}:
+                _write_cmd_assessment(lines, raw, "originale")
 
             if item is None:
                 reason = failure_reasons.get(payload_id, "il payload non compare tra gli output validati dell'Offuscatore.")
@@ -360,6 +389,8 @@ def write_result_report(
                 lines.append(f"Dettagli passaggi non riusciti: {failure_reasons[payload_id]}")
             if vuln_type.lower() == "xss":
                 _write_xss_assessment(lines, transformed, "trasformato")
+            elif vuln_type.lower() in {"cmd_injection", "command-injection", "command_injection"}:
+                _write_cmd_assessment(lines, transformed, "trasformato")
             lines.append("")
 
     lines.extend([

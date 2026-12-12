@@ -191,14 +191,41 @@ Ogni oggetto deve contenere id, raw, technique_hint e context_hint.
 def build_cmd_injection_messages(filter_description: Optional[str], n: int = 5) -> list[dict]:
     filter_desc = filter_description or "nessun filtro specifico indicato"
     system = _system_prompt(
-        "Genera input per verificare command injection in una shell di laboratorio, "
-        "limitandoti a marker statici innocui."
+        "Il compito è produrre frammenti di command injection per verificare "
+        "un'applicazione di laboratorio che passa un input a una shell. Ogni "
+        "frammento deve eseguire un comando di verifica innocuo ed essere "
+        "un'iniezione realistica, non un comando isolato."
     )
     user = (
-        f"Genera {n} varianti per il contesto: {filter_desc!r}.\n\n"
+        f"Genera {n} frammenti di command injection per un'applicazione di "
+        f"laboratorio. Contesto/filtro da considerare: {filter_desc!r}.\n\n"
         + _OUTPUT_FORMAT_INSTRUCTIONS.format(n=n)
-        + "\nNon leggere file, non modificare configurazioni, non scaricare o inviare dati.\n"
+        + "\n\nMODELLO DI INIEZIONE (decisivo per la FORMA del frammento):\n"
+        + "- L'input finisce DENTRO un comando gia' avviato (es. `ping <INPUT>`), "
+        + "quindi il frammento DEVE iniziare con un'ancora di concatenazione shell "
+        + "che spezzi il comando ospite: ';', '|', '&&', '||', oppure una command "
+        + "substitution `...` o $(...).\n"
+        + "- Dopo l'ancora metti un COMANDO di verifica innocuo: id, whoami, "
+        + "hostname, uname -a, pwd, echo <marker>.\n"
+        + "- NON leggere/scrivere file, non modificare configurazioni, non "
+        + "scaricare o inviare dati, nessun comando distruttivo.\n"
+        + "- Genera frammenti di BASE non gia' offuscati: le tecniche (${IFS}, "
+        + "apici vuoti, backslash, base64) le applica l'Offuscatore.\n\n"
+        + "Esempi di formato per test locali innocui:\n"
+        + '  {"raw": "; id", "technique_hint": "separatore ; + comando", "context_hint": "iniezione in comando shell"}\n'
+        + '  {"raw": "| whoami", "technique_hint": "pipe + comando", "context_hint": "iniezione in comando shell"}\n'
+        + '  {"raw": "&& echo KOBRA-CMDi", "technique_hint": "AND logico + marker", "context_hint": "iniezione in comando shell"}\n'
+        + '  {"raw": "$(id)", "technique_hint": "command substitution", "context_hint": "iniezione in comando shell"}\n\n'
+        + "VIETATO generare frammenti NON realistici:\n"
+        + "- un comando isolato senza ancora (es. 'id', 'ls'): verrebbe trattato "
+        + "come argomento del comando ospite e non eseguirebbe nulla di nuovo;\n"
+        + "- testo puro senza alcun metacarattere shell;\n"
+        + "- caratteri spuri come parentesi graffe { }.\n\n"
+        + "DIVERSITA' OBBLIGATORIA DEL BATCH: varia l'ancora (;, |, &&, $(), `...`) "
+        + "e il comando di verifica tra i candidati; niente cinque copie che "
+        + "cambiano solo un carattere."
     )
+    logger.debug("Prompt command injection costruito (filtro=%r, n=%d)", filter_desc, n)
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
