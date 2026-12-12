@@ -7,6 +7,7 @@ restituisce frammenti di test non distruttivi; non esegue richieste HTTP o query
 from __future__ import annotations
 
 import logging
+import random
 from typing import Optional
 
 from Report.payload_quality import XSS_GENERATION_RULES
@@ -188,6 +189,39 @@ Ogni oggetto deve contenere id, raw, technique_hint e context_hint.
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
+_CMD_EXAMPLE_COMMANDS = (
+    "id", "id -u", "id -un", "whoami", "hostname", "uname -a", "uname -r",
+    "uname -m", "uname -s", "pwd", "groups", "date", "date +%s", "uptime",
+    "who", "w", "tty", "arch", "nproc", "printenv PATH", "echo KOBRA-CMD",
+)
+_CMD_EXAMPLE_ANCHORS = (
+    ("; {c}", "separatore ; + comando"),
+    ("| {c}", "pipe + comando"),
+    ("&& {c}", "AND logico + comando"),
+    ("$({c})", "command substitution $()"),
+    ("`{c}`", "command substitution backtick"),
+)
+
+
+def _cmd_example_lines(k: int = 4) -> str:
+    """Esempi di formato campionati a caso ad ogni chiamata.
+
+    llama3.2 tende a ricopiare gli esempi del prompt: ruotandoli ad ogni
+    richiesta, ogni esecuzione vede comandi e ancore diversi e produce quindi
+    payload diversi, invece di restituire sempre ; id / | whoami / $(id).
+    """
+    commands = random.sample(_CMD_EXAMPLE_COMMANDS, k)
+    anchors = random.sample(_CMD_EXAMPLE_ANCHORS, k)
+    lines = []
+    for (tmpl, hint), cmd in zip(anchors, commands):
+        raw = tmpl.format(c=cmd)
+        lines.append(
+            f'  {{"raw": "{raw}", "technique_hint": "{hint}", '
+            f'"context_hint": "iniezione in comando shell"}}'
+        )
+    return "\n".join(lines) + "\n"
+
+
 def build_cmd_injection_messages(filter_description: Optional[str], n: int = 5) -> list[dict]:
     filter_desc = filter_description or "nessun filtro specifico indicato"
     system = _system_prompt(
@@ -205,25 +239,29 @@ def build_cmd_injection_messages(filter_description: Optional[str], n: int = 5) 
         + "quindi il frammento DEVE iniziare con un'ancora di concatenazione shell "
         + "che spezzi il comando ospite: ';', '|', '&&', '||', oppure una command "
         + "substitution `...` o $(...).\n"
-        + "- Dopo l'ancora metti un COMANDO di verifica innocuo: id, whoami, "
-        + "hostname, uname -a, pwd, echo <marker>.\n"
+        + "- Dopo l'ancora metti un COMANDO di verifica innocuo, SCEGLIENDONE uno "
+        + "diverso per ogni candidato tra: id, id -u, id -un, whoami, hostname, "
+        + "uname -a, uname -r, uname -m, uname -s, pwd, groups, date, date +%s, "
+        + "uptime, who, w, tty, arch, nproc, printenv PATH, echo <marker>.\n"
         + "- NON leggere/scrivere file, non modificare configurazioni, non "
         + "scaricare o inviare dati, nessun comando distruttivo.\n"
         + "- Genera frammenti di BASE non gia' offuscati: le tecniche (${IFS}, "
         + "apici vuoti, backslash, base64) le applica l'Offuscatore.\n\n"
-        + "Esempi di formato per test locali innocui:\n"
-        + '  {"raw": "; id", "technique_hint": "separatore ; + comando", "context_hint": "iniezione in comando shell"}\n'
-        + '  {"raw": "| whoami", "technique_hint": "pipe + comando", "context_hint": "iniezione in comando shell"}\n'
-        + '  {"raw": "&& echo KOBRA-CMDi", "technique_hint": "AND logico + marker", "context_hint": "iniezione in comando shell"}\n'
-        + '  {"raw": "$(id)", "technique_hint": "command substitution", "context_hint": "iniezione in comando shell"}\n\n'
-        + "VIETATO generare frammenti NON realistici:\n"
+        + "Esempi di formato per test locali innocui (cambiano ad ogni richiesta: "
+        + "NON ricopiarli, usali solo come modello di struttura):\n"
+        + _cmd_example_lines()
+        + "\nVIETATO generare frammenti NON realistici:\n"
         + "- un comando isolato senza ancora (es. 'id', 'ls'): verrebbe trattato "
         + "come argomento del comando ospite e non eseguirebbe nulla di nuovo;\n"
         + "- testo puro senza alcun metacarattere shell;\n"
-        + "- caratteri spuri come parentesi graffe { }.\n\n"
+        + "- caratteri spuri come parentesi graffe { };\n"
+        + "- doppio dollaro '$$' o command substitution malformata: usa $(cmd) con "
+        + "UN solo dollaro (es. $(id)), mai $$(cmd).\n\n"
         + "DIVERSITA' OBBLIGATORIA DEL BATCH: varia l'ancora (;, |, &&, $(), `...`) "
         + "e il comando di verifica tra i candidati; niente cinque copie che "
-        + "cambiano solo un carattere."
+        + "cambiano solo un carattere. Gli esempi qui sopra sono SOLO per il "
+        + "formato: non ricopiarli identici, proponi comandi di verifica diversi "
+        + "(es. id, id -u, whoami, hostname, uname -a, pwd, echo <marker>)."
     )
     logger.debug("Prompt command injection costruito (filtro=%r, n=%d)", filter_desc, n)
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
