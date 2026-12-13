@@ -187,18 +187,46 @@ def _fallback_encoding(value: str) -> Optional[str]:
     return _rewrite_first_js_region(value, rewrite)
 
 
+def _concat_split_points(text: str) -> list:
+    """Punti di taglio casuali: numero di pezzi 'n' generico e lunghezze variabili.
+
+    Sceglie a caso in quanti segmenti spezzare la stringa (da 2 fino a tutti i
+    caratteri separati) e dove tagliare. Ogni segmento resta di almeno 1
+    carattere (tagli distinti in [1, len-1]), quindi la ricostruzione e' sempre
+    esatta. Non e' riproducibile di proposito: ad ogni esecuzione la forma della
+    concatenazione cambia, rendendo l'offuscamento piu' generico.
+    """
+    n = len(text)
+    if n < 2:
+        return []
+    # Numero di tagli casuale: da 1 (2 pezzi) fino a n-1 (ogni carattere separato).
+    num_cuts = random.randint(1, n - 1)
+    # Posizioni di taglio distinte in [1, n-1] -> nessun pezzo vuoto.
+    cuts = sorted(random.sample(range(1, n), num_cuts))
+    return cuts
+
+
 def _fallback_concatenation(value: str) -> Optional[str]:
     def rewrite(body: str) -> Optional[str]:
         literal = re.search(r"(?P<quote>['\"])(?P<text>[^'\"\\\r\n]{2,})(?P=quote)", body)
         if not literal:
             return None
         text_value = literal.group("text")
-        midpoint = max(1, len(text_value) // 2)
         quote = literal.group("quote")
-        replacement = (
-            quote + text_value[:midpoint] + quote + "+"
-            + quote + text_value[midpoint:] + quote
-        )
+        cuts = _concat_split_points(text_value)
+        if not cuts:
+            return None
+        pieces = []
+        start = 0
+        for cut in cuts:
+            pieces.append(text_value[start:cut])
+            start = cut
+        pieces.append(text_value[start:])
+        # Nessun pezzo vuoto: se accade (testo troppo corto), ricade su 2 pezzi a meta'.
+        if any(len(p) == 0 for p in pieces):
+            mid = max(1, len(text_value) // 2)
+            pieces = [text_value[:mid], text_value[mid:]]
+        replacement = "+".join(quote + p + quote for p in pieces)
         return body[:literal.start()] + replacement + body[literal.end():]
 
     return _rewrite_first_js_region(value, rewrite)

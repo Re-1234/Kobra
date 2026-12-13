@@ -57,10 +57,10 @@ class GeneratorAgentConfig:
     temperature: float = 0.8
     top_p: float = 0.9
     # Retry per errori di rete, JSON o struttura del batch iniziale.
-    max_retries: int = 6
+    max_retries: int = 4
     # Retry indipendenti per correggere ciascun candidato XSS/SQLi respinto.
-    max_candidate_repair_attempts: int = 5
-    retry_backoff_seconds: float = 2.0
+    max_candidate_repair_attempts: int = 3
+    retry_backoff_seconds: float = 0.3
     request_timeout_seconds: int = 120
     output_dir: str = "output/generated_payloads"
     save_json: bool = False
@@ -550,6 +550,9 @@ class GeneratorAgent(XssRepairMixin, SqliRepairMixin, CmdRepairMixin):
         options: dict[str, Any] = {
             "temperature": self.config.temperature,
             "top_p": self.config.top_p,
+            # Limita i token in uscita: un batch di payload JSON e' corto, cosi'
+            # il modello non "divaga" generando testo inutile (piu' veloce).
+            "num_predict": 512,
         }
         effective_seed = seed if seed is not None else self.config.seed
         if effective_seed is not None:

@@ -57,8 +57,8 @@ class ObfuscatorAgentConfig:
     temperature: float = 0.4
     top_p: float = 0.9
     max_retries: int = 5          # tentativi per singola tecnica
-    retry_backoff_seconds: float = 2.0
-    request_timeout_seconds: int = 180
+    retry_backoff_seconds: float = 0.3
+    request_timeout_seconds: int = 60
     output_dir: str = "output/obfuscated_payloads"
     save_json: bool = False
     retry_on_technique_mismatch: bool = True
@@ -270,6 +270,40 @@ class ObfuscatorAgent:
                 temperature=self.config.temperature,
                 raw_model_output="",
             )
+
+        if vuln_type.strip().lower() == "xss":
+            # XSS: percorso DETERMINISTICO PRIMA dell'LLM. La trasformazione
+            # deterministica (case-mixing, encoding, concatenation, template-literal)
+            # e' meccanica, istantanea e gia' validata: quando riesce evitiamo
+            # decine di chiamate LLM che fallirebbero comunque e poi ricadrebbero
+            # qui. L'LLM resta come RISERVA: se il deterministico non e'
+            # applicabile al payload corrente (ritorna None), si prosegue sotto
+            # con i tentativi del modello.
+            xss_fast = _deterministic_xss_fallback(payload.raw, technique)
+            if xss_fast is not None:
+                detected = _detect_techniques(payload.raw, xss_fast, vuln_type)
+                logger.info(
+                    "Trasformazione XSS deterministica applicata (percorso rapido): payload=%s tecnica=%s",
+                    payload.id, technique,
+                )
+                return ObfuscationResult(
+                    vuln_type=vuln_type,
+                    items=[ObfuscatedPayload(
+                        original_id=payload.id,
+                        obfuscated=xss_fast,
+                        original_raw=payload.raw,
+                        technique=technique,
+                        technique_plausibile=True,
+                        techniques_requested=[technique],
+                        techniques_detected=detected,
+                        techniques_failed=[],
+                        transformation_source="trasformazione deterministica xss",
+                        dbms=payload.dbms,
+                    )],
+                    model=self.config.model,
+                    temperature=self.config.temperature,
+                    raw_model_output="",
+                )
 
         messages = [dict(message) for message in self.prompt_builder(generation_result.payloads, technique)]
         if prior_failures:
